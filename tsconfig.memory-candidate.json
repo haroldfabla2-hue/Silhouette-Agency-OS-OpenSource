@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "types": ["node", "vite/client"] },
+  "include": [
+    "services/embeddingResolverPort.ts", "services/continuumMemory.ts", "services/lancedbService.ts", "services/geminiService.ts",
+    "server/routes/v1/memory.routes.ts", "server/gateway/wsGateway.ts", "server/controllers/chatController.ts", "types.ts",
+    "tests/automated/memory-embedding-unavailable-providers-off.test.ts", "tests/automated/memory-embedding-unavailable-cloud-only-nokey.test.ts",
+    "tests/automated/lancedb-coverage-ids.test.ts", "tests/automated/fase1-embeddings-honest.test.ts", "tests/real-process/memory-boot-order/entry.ts"
+  ],
+  "exclude": ["node_modules", "dist"]
+}
