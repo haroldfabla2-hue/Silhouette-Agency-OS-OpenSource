@@ -1,0 +1,112 @@
+# CANDIDATE FOR REVIEW. NOT PUBLISHED. NOT EXECUTED. No result is claimed by this file.
+# Trigger: push to a dedicated branch only (no workflow_dispatch, so nothing is needed on main, no merge).
+# Free by design: ONE job on the standard ubuntu-24.04 runner in a PUBLIC repo; no artifacts, cache, packages,
+# services, matrix, retries, larger runners. Docs: docs.github.com/en/billing/concepts/product-billing/github-actions
+name: lifecycle-validation
+on:
+  push:
+    branches: ['validation/lifecycle-**']
+permissions: {}
+concurrency: { group: lifecycle-validation, cancel-in-progress: false }
+env:
+  BASE_COMMIT: cd0066be67748f5948515bf3d20e6edc36d7b7c0
+  BASE_TREE: 400b13d1ca7406c98e42c8d8c4975a4456bc1fb2
+  NODE_IMAGE: node:22.18.0-bookworm-slim@sha256:752ea8a2f758c34002a0461bd9f1cee4f9a3c36d48494586f60ffce1fc708e0e
+  REDIS_IMAGE: redis:7.2.13-bookworm@sha256:37aa82f9fdff30517603b2e2c5376b34b106d353c2b508262260d3bb0d2c21ba
+jobs:
+  validate:
+    # Execution guard: right repo, right actor, public repository at run time, dedicated branch.
+    if: >-
+      github.repository == 'haroldfabla2-hue/Silhouette-Agency-OS-OpenSource' &&
+      github.actor == 'haroldfabla2-hue' &&
+      github.event.repository.private == false &&
+      startsWith(github.ref, 'refs/heads/validation/lifecycle-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+        with: { fetch-depth: 0, persist-credentials: false }
+
+      - name: Exact tree guard (git + sha256sum only, no product code)
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse "$BASE_COMMIT^{tree}")" = "$BASE_TREE" ]
+          git merge-base --is-ancestor "$BASE_COMMIT" HEAD
+          cat > "$RUNNER_TEMP/manifest.sha256" <<'MANIFEST'
+          d8630abc6cc9ffa1036cd8030219173c862415488e07452fd56584146dcc0eb7  scripts/validation/container-validate.sh
+          a71371e4ed51adbe4f495c3d1a45f262f19acd962b72da8e897f1b5d27dba7e5  server/backendServices.ts
+          ccb71d7b342990030912e360e8f94d949e520190649735a3029f451733b71b97  services/daemon/daemonStateAdmission.d.ts
+          06f88809951b1057c12a67f374b615e4106014dcc29c9f450fbcb154c0107848  services/daemon/daemonStateAdmission.js
+          b0ad18c13392695cb4eb3f313fd12bf319bc115bfa2f17d4c7360f132c623aba  services/daemon/daemonStateOwner.d.ts
+          1a7c6a52fdc74ea7be126d9ac7ce3aa66b81cde70e447c9172c3fb6780115963  services/daemon/daemonStateOwner.js
+          790fcfac6bb3f1f1d0c03944a1c31b15e472340a90cb9d3d1d1b6a926326f084  services/daemon/serializedStateWriter.d.ts
+          828d288afd93693a47437a0ee18a5b3d9baabd4482a16101bb01e6eb6c0c54df  services/daemon/serializedStateWriter.js
+          ebf77c5387f7c4112673c915067c1871396f1a83106d1fa0bb7b1199e887d6a5  services/daemon/unifiedDaemon.ts
+          6e3dc11fb12a9e8c0fc2ede40be21aea6b8f50aacdad3c7a36f8690006649579  tests/automated/daemon-state-persistence.test.ts
+          e5cec8ec1037b5ec7652295df287eee8e5b212d355fbb47dc20874be948be7aa  tests/daemon-state-writer/contracts.node.cjs
+          c10093dedd70ebec8e31ab6124e63518578c9dd45db3139dd30d54a5da8759d5  tests/daemonStateAdmission.contracts.node.cjs
+          067208075ef707c69accc16d19badcacea8499b674c1e59a136762651f414c36  tests/real/daemon-lifecycle-real.test.ts
+          ffe80e0fd90537db56a5a81ee2be01fcecf07e95cb0394159dd6d37e2e15aa90  vitest.real-daemon.config.ts
+          MANIFEST
+          sed -i 's/^          //' "$RUNNER_TEMP/manifest.sha256"
+          cut -c67- "$RUNNER_TEMP/manifest.sha256" | sort > "$RUNNER_TEMP/allowed.txt"
+          echo ".github/workflows/lifecycle-validation.yml" >> "$RUNNER_TEMP/allowed.txt"; sort -o "$RUNNER_TEMP/allowed.txt" "$RUNNER_TEMP/allowed.txt"
+          git diff --name-only "$BASE_COMMIT" HEAD | sort > "$RUNNER_TEMP/changed.txt"
+          diff "$RUNNER_TEMP/allowed.txt" "$RUNNER_TEMP/changed.txt"      # changed paths must be exactly the allowed set
+          sha256sum -c "$RUNNER_TEMP/manifest.sha256"
+          [ -z "$(git status --porcelain)" ]
+          echo "tree=$(git rev-parse HEAD^{tree}) head=$(git rev-parse HEAD)"
+
+      - name: Dependencies (network ON; third-party install code only; no secrets; no product code)
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/deps"; mkdir -p "$D"; cp package.json package-lock.json "$D/"
+          docker run --name sil-deps --init --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            --memory 4g --pids-limit 1024 -e HOME=/tmp -e npm_config_cache=/tmp/npm -e PUPPETEER_SKIP_DOWNLOAD=true \
+            -e PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=true --tmpfs /tmp:size=2g,exec -v "$D:/d" -w /d "$NODE_IMAGE" \
+            sh -c 'npm ci --ignore-scripts && npm rebuild better-sqlite3 && ls node_modules/better-sqlite3/build/Release/*.node'
+          docker rm sil-deps
+          # Residual: only better-sqlite3 install script runs (explicit allowlist); its prebuilt binary download uses egress.
+
+      - name: Image (copy redis-server from a pinned official image; no apt)
+        run: |
+          set -euo pipefail
+          printf 'FROM %s\nCOPY --from=%s /usr/local/bin/redis-server /usr/local/bin/redis-server\nCOPY --from=%s /usr/lib/x86_64-linux-gnu/libssl.so.3 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/lib/x86_64-linux-gnu/\n' "$NODE_IMAGE" "$REDIS_IMAGE" "$REDIS_IMAGE" | docker build -t sil-val -
+          # Layer-inspected on 27 Nov: redis-server NEEDS libm, libssl.so.3, libcrypto.so.3, libc; node-slim has libc/libm only.
+          docker run --rm --network none sil-val sh -c 'cd / && printf "%s\n" "d0c7f7c99f0a1832746fb0741c3ebf45294d665ea0b6a1b9dc51edf5638b027f  /usr/local/bin/redis-server" "59d05945be216348714894906b60b8411e9d8dfdd414c38cb1024e3011bb9630  /usr/lib/x86_64-linux-gnu/libssl.so.3" "7c3c55df3d0972beaf53a784401711764aa764ad33c360e45bdc27e1c55a275b  /usr/lib/x86_64-linux-gnu/libcrypto.so.3" | sha256sum -c - && ldd /usr/local/bin/redis-server && ! ldd /usr/local/bin/redis-server | grep -q "not found" && redis-server --version'
+
+      - name: Read-only source copy (repo + node_modules), size-checked
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/src"; mkdir -p "$W"
+          git ls-files -z | xargs -0 -I{} cp --parents {} "$W/"
+          cp -a "$RUNNER_TEMP/deps/node_modules" "$W/node_modules"
+          SZ=$(du -sm "$W" | cut -f1); echo "src_mb=$SZ"; [ "$SZ" -lt 3500 ]   # must fit the 4g tmpfs; the container re-checks with ENOSPC
+
+      - name: Validate (ALL product code, NO network)
+        run: |
+          set -uo pipefail
+          timeout --kill-after=20 1200 docker run --name sil-run --init --network none --read-only \
+            --tmpfs /tmp:size=768m,exec --tmpfs "/work:size=4g,exec,mode=0755,uid=$(id -u),gid=$(id -g)" \
+            --ulimit fsize=1073741824 --log-driver none \
+            --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --memory 11g --memory-swap 11g --pids-limit 1024 --cpus 2 \
+            -e HOME=/tmp -e NODE_OPTIONS=--max-old-space-size=4096 \
+            -v "$RUNNER_TEMP/src:/src:ro" -w /work sil-val bash /src/scripts/validation/container-validate.sh 2>&1 | tee "$RUNNER_TEMP/validate.log"
+          rc=${PIPESTATUS[0]}
+          { echo '### lifecycle-validation'; echo "exit=$rc"; grep -E '^(->|==|interfaces|CapEff|external|overall|workdir|[0-9a-f]{64} )' "$RUNNER_TEMP/validate.log"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Container final state (always)
+        if: always()
+        run: |
+          set -uo pipefail
+          docker ps -a --format '{{.Names}} {{.Status}}'
+          if docker inspect sil-run >/dev/null 2>&1; then
+            docker inspect sil-run --format 'network={{.HostConfig.NetworkMode}} readonly={{.HostConfig.ReadonlyRootfs}} mem={{.HostConfig.Memory}} pids={{.HostConfig.PidsLimit}} user={{.Config.User}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' | tee "$RUNNER_TEMP/inspect.txt"
+            grep -q 'network=none' "$RUNNER_TEMP/inspect.txt" && grep -q 'readonly=true' "$RUNNER_TEMP/inspect.txt" && grep -q 'mem=11811160064' "$RUNNER_TEMP/inspect.txt" || { echo "INSPECT MISMATCH"; docker rm -f sil-run sil-deps 2>/dev/null; exit 1; }
+            cat "$RUNNER_TEMP/inspect.txt" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          docker rm -f sil-run sil-deps 2>/dev/null || true
+          test -z "$(docker ps -aq)" && echo "no containers left"
