@@ -15,9 +15,9 @@ import { narrative } from "./narrativeService";
 import { chronos } from "./chronosService";
 import { cfo } from "./cfoService";
 import { contextAssembler } from "./contextAssembler";
-import { localEmbeddingService } from "./localEmbeddingService";
-import { LOCAL_EMBEDDING_IDENTITY, geminiIdentity, type EmbeddingIdentity } from "./embeddingIdentity";
+import { geminiIdentity, type EmbeddingIdentity } from "./embeddingIdentity";
 import { quotaLedger } from './quotaLedger'; // [PR-K]
+import { registerEmbeddingResolver } from './embeddingResolverPort';
 
 
 
@@ -1178,17 +1178,17 @@ export const analyzeImage = async (
 };
 
 let consecutiveEmbeddingFailures = 0;
-let isLocalEmbeddingPrimary = false;
 
 export const generateEmbedding = async (text: string): Promise<number[] | null> => {
-    const embedded = await generateEmbeddingWithIdentity(text);
+    // Identity-less callers can neither persist nor query by identity, so they never receive a vector of a substituted model.
+    // Strict: the real provider's vector or null.
+    const embedded = await generateEmbeddingWithIdentity(text, { allowFallbackIdentity: false });
     return embedded?.vector ?? null;
 };
 
 /**
  * Embedding + TRUE identity (the model and dimension that actually produced
- * the vector: Gemini primary, Gemini fallback, or the local all-MiniLM-L6-v2
- * engine). Callers that persist or query vectors must use this so write and
+ * the vector: Gemini primary or Gemini fallback; there is no local engine). Callers that persist or query vectors must use this so write and
  * read identities can never silently diverge.
  */
 export const generateEmbeddingWithIdentity = async (text: string, opts?: { allowFallbackIdentity?: boolean; preReserved?: boolean }): Promise<{ vector: number[]; identity: EmbeddingIdentity } | null> => {
@@ -1196,24 +1196,13 @@ export const generateEmbeddingWithIdentity = async (text: string, opts?: { allow
     // a DIFFERENT model must never be silently substituted into the canonical
     // memory index (one identity space per collection). Strict mode returns null
     // instead - the row stays EMBEDDING_PENDING and is retried when the real
-    // provider recovers. Strict mode also never feeds the 3-strikes latch, so a
-    // memory-path outage cannot silently switch identity for every other caller.
+    // provider recovers. There is no latch and no local engine: a provider
+    // outage never changes the identity space and never stops later attempts to use the provider.
     const allowFallbackIdentity = opts?.allowFallbackIdentity !== false;
-
-    if (isLocalEmbeddingPrimary) {
-        if (!allowFallbackIdentity) return null;
-        // [PA-048] User requested permanent fallback after 3 strikes
-        const localVector = await localEmbeddingService.getEmbedding(text);
-        return localVector ? { vector: localVector, identity: LOCAL_EMBEDDING_IDENTITY } : null;
-    }
 
     const client = ensureClient();
     if (!client) {
-        if (!allowFallbackIdentity) return null;
-        // Fallback to local Transformers.js embedding (all-MiniLM-L6-v2)
-        console.log("[GeminiService] 🔌 Using Local Embedding Fallback for:", text.substring(0, 30));
-        const localVector = await localEmbeddingService.getEmbedding(text);
-        return localVector ? { vector: localVector, identity: LOCAL_EMBEDDING_IDENTITY } : null;
+        return null; // no local embedding engine: a missing vector is null (rows stay EMBEDDING_PENDING), never substituted
     }
 
     try {
@@ -1225,9 +1214,7 @@ export const generateEmbeddingWithIdentity = async (text: string, opts?: { allow
         const cooldown = quotaLedger.cooldownUntil('gemini', DEFAULT_GEMINI_EMBEDDING_MODEL);
         if (cooldown) {
             console.warn(`[GeminiService] provider cooldown active for gemini:${DEFAULT_GEMINI_EMBEDDING_MODEL} until ${new Date(cooldown).toISOString()} (real 429 RetryInfo) - no call burned`);
-            if (!allowFallbackIdentity) return null;
-            const localVector = await localEmbeddingService.getEmbedding(text);
-            return localVector ? { vector: localVector, identity: LOCAL_EMBEDDING_IDENTITY } : null;
+            return null; // no local embedding engine: a missing vector is null (rows stay EMBEDDING_PENDING), never substituted
         }
         // preReserved: caller (backfill governor) already counted this
         // attempt atomically; recording again would double-count.
@@ -1236,9 +1223,7 @@ export const generateEmbeddingWithIdentity = async (text: string, opts?: { allow
             : quotaLedger.recordAttempt('gemini', DEFAULT_GEMINI_EMBEDDING_MODEL);
         if (!qPrimary.allowed) {
             console.warn(`[GeminiService] QUOTA_BUDGET_EXCEEDED: local daily budget for gemini:${DEFAULT_GEMINI_EMBEDDING_MODEL} spent (${qPrimary.used}/${qPrimary.budget} attempts, day ${qPrimary.day}). Degrading honestly until quota reset.`);
-            if (!allowFallbackIdentity) return null;
-            const localVector = await localEmbeddingService.getEmbedding(text);
-            return localVector ? { vector: localVector, identity: LOCAL_EMBEDDING_IDENTITY } : null;
+            return null; // no local embedding engine: a missing vector is null (rows stay EMBEDDING_PENDING), never substituted
         }
 
         try {
@@ -1268,8 +1253,7 @@ export const generateEmbeddingWithIdentity = async (text: string, opts?: { allow
                     const qFallback = quotaLedger.recordAttempt('gemini', FALLBACK_GEMINI_EMBEDDING_MODEL);
                     if (!qFallback.allowed) {
                         console.warn(`[GeminiService] QUOTA_BUDGET_EXCEEDED: local daily budget for gemini:${FALLBACK_GEMINI_EMBEDDING_MODEL} spent (${qFallback.used}/${qFallback.budget} attempts, day ${qFallback.day}).`);
-                        const localVector = await localEmbeddingService.getEmbedding(text);
-                        return localVector ? { vector: localVector, identity: LOCAL_EMBEDDING_IDENTITY } : null;
+                        return null; // no local embedding engine: a missing vector is null (rows stay EMBEDDING_PENDING), never substituted
                     }
                     const result = await client.models.embedContent({
                         model: FALLBACK_GEMINI_EMBEDDING_MODEL,
@@ -1284,15 +1268,7 @@ export const generateEmbeddingWithIdentity = async (text: string, opts?: { allow
                 } catch (fallbackError: any) {
                     consecutiveEmbeddingFailures++;
                     console.error(`[GeminiService] ❌ Fallback Embedding ${FALLBACK_GEMINI_EMBEDDING_MODEL} also failed:`, fallbackError.message || fallbackError);
-
-                    if (consecutiveEmbeddingFailures >= 3) {
-                        isLocalEmbeddingPrimary = true;
-                        console.warn("[GeminiService] 🚨 3 Consecutive API Embedding Failures. Permanently switching to Local Embedding Engine.");
-                    } else {
-                        console.log(`[GeminiService] 🔌 Falling back to Local Embedding Engine (${consecutiveEmbeddingFailures}/3 strikes)...`);
-                    }
-                    const localVector = await localEmbeddingService.getEmbedding(text);
-                    return localVector ? { vector: localVector, identity: LOCAL_EMBEDDING_IDENTITY } : null;
+                    return null; // no local embedding engine: a missing vector is null (rows stay EMBEDDING_PENDING), never substituted
                 }
             } else {
                 consecutiveEmbeddingFailures++;
@@ -1308,14 +1284,7 @@ export const generateEmbeddingWithIdentity = async (text: string, opts?: { allow
                     }
                 }
 
-                if (consecutiveEmbeddingFailures >= 3) {
-                    isLocalEmbeddingPrimary = true;
-                    console.warn("[GeminiService] 🚨 3 Consecutive API Embedding Failures. Permanently switching to Local Embedding Engine.");
-                } else {
-                    console.log(`[GeminiService] 🔌 Falling back to Local Embedding Engine (${consecutiveEmbeddingFailures}/3 strikes)...`);
-                }
-                const localVector = await localEmbeddingService.getEmbedding(text);
-                return localVector ? { vector: localVector, identity: LOCAL_EMBEDDING_IDENTITY } : null;
+                return null; // no local embedding engine: a missing vector is null (rows stay EMBEDDING_PENDING), never substituted
             }
         }
 
@@ -1327,17 +1296,14 @@ export const generateEmbeddingWithIdentity = async (text: string, opts?: { allow
         }
         consecutiveEmbeddingFailures++;
         console.error("[GeminiService] ❌ Critical Embedding Failure:", e?.message || e);
-
-        if (consecutiveEmbeddingFailures >= 3) {
-            isLocalEmbeddingPrimary = true;
-            console.warn("[GeminiService] 🚨 3 Consecutive API Embedding Failures. Permanently switching to Local Embedding Engine.");
-        } else {
-            console.log(`[GeminiService] 🔌 Falling back to Local Embedding Engine (${consecutiveEmbeddingFailures}/3 strikes)...`);
-        }
-        const localVector = await localEmbeddingService.getEmbedding(text);
-        return localVector ? { vector: localVector, identity: LOCAL_EMBEDDING_IDENTITY } : null;
+        return null; // no local embedding engine: a missing vector is null (rows stay EMBEDDING_PENDING), never substituted
     }
 };
+registerEmbeddingResolver(generateEmbeddingWithIdentity, () => {
+    // Side-effect-free readiness for recovery decisions (lazy client creation only; no network call, no local model).
+    if (externalProvidersDisabled()) return { available: false, reason: 'EXTERNAL_PROVIDERS_DISABLED' };
+    return ensureClient() ? { available: true, reason: null } : { available: false, reason: 'NO_GEMINI_API_KEY' };
+});
 
 /** Current Gemini SDK client (null when no API key is configured). */
 export function getGeminiClient(): GoogleGenAI | null {

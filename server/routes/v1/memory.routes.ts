@@ -75,12 +75,13 @@ router.get('/search', async (req, res) => {
             return res.status(400).json({ error: 'Query parameter "q" is required' });
         }
 
-        const results = await continuum.retrieve(query, tag, agentId);
+        const { nodes: results, status: retrieval } = await continuum.retrieveWithStatus(query, tag, agentId);
 
         res.json({
             results,
             query,
-            count: results.length
+            count: results.length,
+            retrieval // additive: { mode: 'semantic' | 'lexical-only', reason, pendingRows }
         });
     } catch (error: any) {
         console.error('[MEMORY] Error searching memory:', error);
