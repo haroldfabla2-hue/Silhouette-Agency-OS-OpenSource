@@ -10,6 +10,9 @@ import { ownedInterval, ownedTimeout, ownedWork, producerAdmissionOpen, producer
  */
 
 import fs from 'fs/promises';
+import { SerializedStateWriter } from './serializedStateWriter.js';
+import { DaemonStateOwner } from './daemonStateOwner.js';
+import { admitDaemonState } from './daemonStateAdmission.js';
 import path from 'path';
 import { redisClient } from '../redisClient';
 import { daemonLog } from '../logger';
@@ -29,6 +32,8 @@ export interface DaemonTask {
 }
 
 interface DaemonState {
+    schemaVersion?: 1;
+    roster?: string[];
     tasks: Record<string, { lastRun: number; runCount: number; errCount: number }>;
     updatedAt: number;
 }
@@ -49,6 +54,12 @@ export class UnifiedDaemon {
     private readonly LOCK_TTL_CAP_MS = 60 * 60 * 1000; // 1 hour
     private readonly STATE_FILE = path.resolve(process.cwd(), 'data', 'daemon_state.json');
 
+    private readonly stateWriter = new SerializedStateWriter(this.STATE_FILE);
+    private readonly stateOwner = new DaemonStateOwner();
+    private startTask: Promise<unknown> | null = null;
+    private stopTask: Promise<unknown> | null = null;
+    private finalFlushTask: Promise<unknown> | null = null;
+    private stateLoad: 'NOT_LOADED' | 'LOADING' | 'ADMITTED' | 'MISSING' | 'BLOCKED' = 'NOT_LOADED';
     private tasks: DaemonTask[] = [];
 
     constructor() {
@@ -97,7 +108,7 @@ export class UnifiedDaemon {
                 intervalMs: 24 * 60 * 60 * 1000, // 24 hours
                 execute: async () => this.runDreamerTask()
             },
-            selfHealingTask
+            {...selfHealingTask}
         ];
 
         // Init optional fields
@@ -107,10 +118,23 @@ export class UnifiedDaemon {
             t.runCount = 0;
             t.errCount = 0;
         });
+        this.stateOwner.changed();
     }
 
     public start() {
-        return ownedWork(() => this.startOwned());
+        if (this.stopTask || this.finalFlushTask) {
+            const rejected = Promise.reject(new Error('DAEMON_STOP_STILL_OWNED'));
+            void rejected.catch(() => {}); return rejected;
+        }
+        // All callers observe the same attempt, including a later rejection.
+        // In particular, isRunning during LOADING is not startup completion.
+        if (this.startTask) return this.startTask;
+        if (!this.stateOwner.accepting) this.stateOwner.reopen();
+        const operation = ownedWork(() => this.stateOwner.run(() => this.startOwned()));
+        this.startTask = operation;
+        void operation.then(() => { if (this.startTask === operation) this.startTask = null; },
+            () => { if (this.startTask === operation) this.startTask = null; });
+        return operation;
     }
 
     private async startOwned() {
@@ -118,7 +142,8 @@ export class UnifiedDaemon {
         this.isRunning = true;
 
         console.log('[DAEMON] 🔋 Starting Unified Cognitive Daemon...');
-        await this.loadState();
+        try { await this.loadState(); }
+        catch (error) { this.stopAdmission(); throw error; }
 
         // [SECURITY] Real readers for autonomy config: proactive tasks (the
         // ones that wake agents, evolve the system or narrate) run ONLY when
@@ -132,18 +157,18 @@ export class UnifiedDaemon {
             const autonomy = configLoader.getConfig().autonomy as AutonomyFlags;
             for (const task of this.tasks) {
                 if (!isTaskAllowedByAutonomy(task.name, autonomy)) {
-                    task.enabled = false;
+                    task.enabled = false; this.stateOwner.changed();
                     console.log(`[DAEMON] ⛔ Task "${task.name}" disabled by config: autonomy.${PROACTIVE_TASK_FLAGS[task.name]}=false`);
                 }
             }
         } catch (cfgErr: any) {
             console.error('[DAEMON] ⛔ Could not read autonomy config; proactive tasks DISABLED (fail-closed):', cfgErr?.message || cfgErr);
             for (const task of this.tasks) {
-                if (PROACTIVE_TASK_FLAGS[task.name]) task.enabled = false;
+                if (PROACTIVE_TASK_FLAGS[task.name]) { task.enabled = false; this.stateOwner.changed(); }
             }
         }
 
-        if (!producerAdmissionOpen()) { this.isRunning = false; return; }
+        if (!this.stateOwner.accepting || !this.isRunning || !producerAdmissionOpen()) { this.isRunning = false; return; }
 
         // Start internal tick system
         this.checkInterval = ownedInterval(() => this.tick(), this.TICK_INTERVAL_MS);
@@ -155,7 +180,7 @@ export class UnifiedDaemon {
         ownedWork(() => import('../../services/systemBus').then(({ systemBus }) => {
             return import('../../types').then(({ SystemProtocol }) => {
                 systemBus.subscribe(SystemProtocol.SYSTEM_RESTART_REQUEST, async (event: any) => {
-                    if (!producerAdmissionOpen()) return;
+                    if (!this.stateOwner.accepting || !producerAdmissionOpen()) return;
                     console.warn('[DAEMON] 🚨 SYSTEM_RESTART_REQUEST RECEIVED!');
                     console.warn(`[DAEMON] ♻️ Initiating Graceful Shutdown (Requested by: ${event.initiator})...`);
                     ownedWork(() => this.stop());
@@ -174,38 +199,52 @@ export class UnifiedDaemon {
     public getRuntimeStatus() {
         return { running: this.isRunning && this.checkInterval !== null,
             enabledTaskCount: this.tasks.filter(task => task.enabled).length,
-            registeredTaskCount: this.tasks.length };
+            registeredTaskCount: this.tasks.length,
+            stateLoad: this.stateLoad, stateOwner: this.stateOwner.status(), persistence: this.stateWriter.status() };
     }
 
     public stop() {
-        if (!this.isRunning) return;
-        this.isRunning = false;
-
-        console.log('[DAEMON] 🛑 Stopping Unified Cognitive Daemon...');
-        if (this.checkInterval) {
-            clearInterval(this.checkInterval);
-            this.checkInterval = null;
-        }
-        if (producerScopeBound()) return this.saveState();
-        this.saveState(); // Original native CLI fire-and-forget behavior
+        if (this.stopTask) return this.stopTask;
+        this.stopAdmission();
+        const operation = this.flushStoppedState();
+        this.stopTask = operation;
+        // Clear only this owner, and consume ignored native rejection visibly.
+        void operation.then(() => { if (this.stopTask === operation) this.stopTask = null; },
+            error => { console.warn('[DAEMON] State stop not settled:', error.message);
+                if (this.stopTask === operation) this.stopTask = null; });
+        return operation;
     }
-
-    // Dedicated owner calls admission before the aggregate work barrier, then
-    // flushes only after every tracked tick completed. No premature state save.
     public stopAdmission(): void {
+        this.stateOwner.close();
         this.isRunning = false;
         if (this.checkInterval) { clearInterval(this.checkInterval); this.checkInterval = null; }
     }
-    public async flushStoppedState(): Promise<void> {
-        if (this.isRunning) throw new Error('DAEMON_ADMISSION_OPEN');
-        await this.saveState();
+    public flushStoppedState() {
+        if (this.finalFlushTask) return this.finalFlushTask;
+        const operation = this.flushStoppedStateOwned();
+        this.finalFlushTask = operation;
+        void operation.then(() => { if (this.finalFlushTask === operation) this.finalFlushTask = null; },
+            () => { if (this.finalFlushTask === operation) this.finalFlushTask = null; });
+        return operation;
     }
-
-    private async tick() {
+    private async flushStoppedStateOwned() {
+        if (this.isRunning || this.stateOwner.accepting) throw new Error('DAEMON_ADMISSION_OPEN');
+        await this.stateOwner.settle();
+        const custody = this.stateOwner.custody(() => this.captureState());
+        const recovery = await this.stateWriter.recoverAggregate(custody);
+        await this.stateWriter.flush();
+        return recovery;
+    }
+    private tick() {
+        const operation = this.stateOwner.run(() => this.tickOwned());
+        void operation.catch(error => console.warn('[DAEMON] State tick not persisted:', error.message));
+        return operation;
+    }
+    private async tickOwned() {
         const now = Date.now();
 
         for (const task of this.tasks) {
-            if (!producerAdmissionOpen()) return;
+            if (!this.stateOwner.accepting || !producerAdmissionOpen()) return;
             if (!task.enabled) continue;
 
             const timeSinceLastRun = now - (task.lastRun || 0);
@@ -237,6 +276,10 @@ export class UnifiedDaemon {
                     continue;
                 }
 
+                // This task attempt was accepted at the loop admission check
+                // BEFORE awaiting Redis. Local stop joins it rather than
+                // abandoning its newly acquired lease. Global refusal remains
+                // unchanged and is not overridden by local ownership.
                 if (!producerAdmissionOpen()) return;
                 const t0 = Date.now();
                 daemonLog.info({ task: task.name }, '▶ inicio');
@@ -244,11 +287,11 @@ export class UnifiedDaemon {
                 try {
                     await task.execute();
                     task.lastRun = Date.now();
-                    task.runCount = (task.runCount || 0) + 1;
+                    task.runCount = (task.runCount || 0) + 1; this.stateOwner.changed();
                     daemonLog.info({ task: task.name, durationMs: Date.now() - t0 }, '✓ completado');
                 } catch (error: any) {
                     task.lastRun = Date.now(); // Prevent immediate retry loops
-                    task.errCount = (task.errCount || 0) + 1;
+                    task.errCount = (task.errCount || 0) + 1; this.stateOwner.changed();
                     console.error(`[DAEMON: FAULT] ❌ ${task.name} failed (Attempt #${task.errCount}):`, error.message);
                 }
 
@@ -260,63 +303,65 @@ export class UnifiedDaemon {
     // ─── STATE PERSISTENCE ────────────────────────────────────────────────
 
     private async loadState() {
+        this.stateLoad = 'LOADING';
         try {
             await fs.mkdir(path.dirname(this.STATE_FILE), { recursive: true });
-            const data = await fs.readFile(this.STATE_FILE, 'utf-8');
-            const state = JSON.parse(data) as DaemonState;
-
-            for (const task of this.tasks) {
-                if (state.tasks[task.name]) {
-                    task.lastRun = state.tasks[task.name].lastRun;
-                    task.runCount = state.tasks[task.name].runCount;
-                    task.errCount = state.tasks[task.name].errCount;
+            let data: string;
+            try { data = await fs.readFile(this.STATE_FILE, 'utf-8'); }
+            catch (error: any) {
+                if (error.code !== 'ENOENT') throw error;
+                // A dangling leaf symlink is not an absent state document.
+                try { await fs.lstat(this.STATE_FILE); }
+                catch (observed: any) {
+                    if (observed.code !== 'ENOENT') throw observed;
+                    this.stateLoad = 'MISSING';
+                    return;
                 }
+                throw new Error('DAEMON_STATE_UNREADABLE_EXISTING_ENTRY');
             }
-            daemonLog.info({ taskCount: this.tasks.length }, 'Loaded daemon state');
-        } catch (e: any) {
-            if (e.code !== 'ENOENT') {
-                console.warn(`[DAEMON] Failed to load state: ${e.message}`);
-                // Quarantine, never delete: keep the unreadable file for
-                // forensics and boot fresh instead of warning on every load.
-                try {
-                    await fs.rename(this.STATE_FILE, `${this.STATE_FILE}.corrupt-${Date.now()}`);
-                } catch { /* quarantine is best-effort */ }
+            const admitted = admitDaemonState(data, this.tasks.map(task => task.name));
+            daemonLog.info({ taskCount: admitted.updates.length }, 'Admitted daemon state for load');
+            // Admission validates every persisted entry before any live field
+            // changes. No await or external callback during the application.
+            for (const update of admitted.updates) {
+                const task = this.tasks.find(task => task.name === update.name)!;
+                task.lastRun = update.lastRun;
+                task.runCount = update.runCount;
+                task.errCount = update.errCount;
             }
+            if (admitted.updates.length) this.stateOwner.changed();
+            this.stateLoad = 'ADMITTED';
+        } catch (error) {
+            this.stateLoad = 'BLOCKED';
+            // Keep original bytes/path and existing in-memory metadata. No
+            // quarantine rename, automatic repair or fallback empty snapshot.
+            console.error('[DAEMON] State load blocked; original retained.');
+            throw error;
         }
     }
 
+    private captureState(): string {
+        if (this.stateLoad !== 'ADMITTED' && this.stateLoad !== 'MISSING')
+            throw new Error('DAEMON_STATE_LOAD_NOT_ADMITTED');
+        // Full authoritative current roster and fields, not caller-supplied
+        // coverage or sequence arithmetic. The roster is privately owned.
+        const roster = this.tasks.map(task => task.name);
+        if (new Set(roster).size !== roster.length) throw new Error('DAEMON_STATE_ROSTER_DUPLICATE');
+        const state: DaemonState = {schemaVersion: 1, roster, tasks: {}, updatedAt: Date.now()};
+        for (const task of this.tasks) {
+            if (![task.lastRun ?? 0, task.runCount ?? 0, task.errCount ?? 0]
+                .every(value => Number.isSafeInteger(value) && value >= 0))
+                throw new Error('DAEMON_STATE_COUNTER_INVALID');
+            state.tasks[task.name] = {lastRun: task.lastRun || 0,
+                runCount: task.runCount || 0, errCount: task.errCount || 0};
+        }
+        return JSON.stringify(state, null, 2);
+    }
     private async saveState() {
-        try {
-            const state: DaemonState = {
-                tasks: {},
-                updatedAt: Date.now()
-            };
-
-            for (const task of this.tasks) {
-                state.tasks[task.name] = {
-                    lastRun: task.lastRun || 0,
-                    runCount: task.runCount || 0,
-                    errCount: task.errCount || 0
-                };
-            }
-
-            // Atomic write: serialize to a tmp sibling, fsync, then rename
-            // over the state file. An unclean exit mid-write then leaves the
-            // previous good file intact instead of a truncated one (observed
-            // in prod: repeated "Unexpected end of JSON input" load failures).
-            const tmpFile = `${this.STATE_FILE}.tmp`;
-            const payload = JSON.stringify(state, null, 2);
-            const handle = await fs.open(tmpFile, 'w');
-            try {
-                await handle.writeFile(payload, 'utf-8');
-                await handle.sync();
-            } finally {
-                await handle.close();
-            }
-            await fs.rename(tmpFile, this.STATE_FILE);
-        } catch (e: any) {
+        try { return await this.stateWriter.write(this.captureState()); }
+        catch (error: any) {
             if (producerScopeBound()) throw new Error('DAEMON_STATE_PERSISTENCE_FAILED');
-            console.warn(`[DAEMON] Failed to save state: ${e.message}`);
+            console.warn(`[DAEMON] Failed to save state: ${error.message}`);
         }
     }
 
