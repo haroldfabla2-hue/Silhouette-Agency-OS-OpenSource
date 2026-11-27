@@ -46,6 +46,14 @@ function knowledgeSchema(): Schema {
     ]);
 }
 
+/** ageMs = age of the numbers (they are as of that moment). unprojected null = identity unknown. legacyUnprojectable null = not computed (identity unknown). */
+export interface CoverageSnapshot { pending: number; unprojected: number | null; legacyUnprojectable: boolean | null; ageMs: number }
+/** Single row -> node mapper. The pending marker is meaningful only while the row IS pending: canonical json_data is never rewritten on projection, so a READY row can still carry a stale marker. */
+function rowToNode(row: any): MemoryNode {
+    const node = JSON.parse(row.json_data) as MemoryNode;
+    if (row.embedding_state !== undefined && row.embedding_state !== 'EMBEDDING_PENDING' && node.embeddingPending) delete node.embeddingPending;
+    return node;
+}
 export class LanceDbService {
     private annStatus: ReturnType<typeof selectVectorEngine> | null = null;
     private annModule: UsearchModule | null = null;
@@ -348,7 +356,7 @@ export class LanceDbService {
                 return current.query().where(`id = '${safeId}'`).limit(2).toArray();
             });
             if (rows.length > 1) throw new Error(`Duplicate memory ID in LanceDB: ${id}`);
-            if (rows.length) return JSON.parse(rows[0].json_data) as MemoryNode;
+            if (rows.length) return rowToNode(rows[0]);
         }
         return null;
     }
@@ -376,7 +384,7 @@ export class LanceDbService {
             for (const row of rows) {
                 if (seen.has(row.id)) throw new Error(`Duplicate memory ID in LanceDB: ${row.id}`);
                 seen.add(row.id);
-                if (!found.has(row.id)) found.set(row.id, JSON.parse(row.json_data) as MemoryNode);
+                if (!found.has(row.id)) found.set(row.id, rowToNode(row));
             }
         }
         return found;
@@ -445,7 +453,9 @@ export class LanceDbService {
         await this.ensureInitialized();
         if (!this.db) throw new Error('LanceDB is unavailable');
         const name = this.vectorTableName(identity);
-        const record = { id: node.id, vector, ownerId: node.ownerId || 'system', json_data: JSON.stringify(node) };
+        // The PROJECTION row is new data, so it is written without the pending marker. The canonical json_data is never rewritten here.
+        const { embeddingPending: _stale, ...cleanNode } = node as MemoryNode & { embeddingPending?: unknown };
+        const record = { id: node.id, vector, ownerId: node.ownerId || 'system', json_data: JSON.stringify(cleanNode) };
         const names = await this.db.tableNames();
         const table = names.includes(name) ? await this.db.openTable(name) : await this.db.createTable(name, [record]);
         // Intent-first: the durable ANN pending row is written BEFORE the
@@ -468,7 +478,81 @@ export class LanceDbService {
         await this.ensureInitialized();
         if (!this.table) return [];
         const rows = await this.withCurrentTable('memory_records_v2', () => this.table!.query().where("embedding_state = 'EMBEDDING_PENDING'").limit(limit).toArray());
-        return rows.map(r => JSON.parse(r.json_data));
+        return rows.map(r => rowToNode(r));
+    }
+    /** Pending rows, optionally limited by an owner scope filter (scopeSql). Counts only; no row content. */
+    public async countPendingEmbeddings(filter?: string): Promise<number> {
+        await this.ensureInitialized();
+        if (!this.table) return 0;
+        const where = filter && filter !== 'true' ? `(${filter}) AND embedding_state = 'EMBEDDING_PENDING'` : "embedding_state = 'EMBEDDING_PENDING'";
+        return this.withCurrentTable('memory_records_v2', () => this.table!.countRows(where));
+    }
+    private coverageCache = new Map<string, { at: number; value: Omit<CoverageSnapshot, 'ageMs'> }>();
+    private coverageInFlight = new Map<string, Promise<void>>();
+    private coverageNextAttempt = new Map<string, number>();
+    /** Minimum time between recomputations of one key (also the backoff after a failed computation). Bounds the scan load: at most
+     * one background computation per key per interval, however many searches or writes happen. */
+    static readonly COVERAGE_REFRESH_MIN_MS = 15_000;
+    /** A snapshot older than this is no longer enough for a clean 'semantic' (the status reports COVERAGE_STALE). */
+    static readonly COVERAGE_FRESH_MAX_MS = 60_000;
+
+    /** HOT PATH, synchronous, no I/O: returns the last snapshot WITH its age, or null (= unknown) if none exists yet. Starts at most
+     * one background refresh per key per COVERAGE_REFRESH_MIN_MS. Writes do not discard the snapshot (that made the healthy state flap);
+     * they only age it. Writes by this or other processes are therefore visible with up to REFRESH_MIN + computation time of lag. */
+    public coverageSnapshot(identity: EmbeddingIdentity | null, scope: { ownerId?: string }): CoverageSnapshot | null {
+        const key = `${identity ? this.vectorTableName(identity) : 'none'}|${scope.ownerId ?? ''}`;
+        const now = Date.now();
+        const hit = this.coverageCache.get(key);
+        if ((!hit || now - hit.at >= LanceDbService.COVERAGE_REFRESH_MIN_MS) && !this.coverageInFlight.has(key) && now >= (this.coverageNextAttempt.get(key) ?? 0)) {
+            const task = this.computeCoverage(identity, scope)
+                .then(value => { this.coverageCache.set(key, { at: Date.now(), value }); })
+                .catch(e => { this.coverageNextAttempt.set(key, Date.now() + LanceDbService.COVERAGE_REFRESH_MIN_MS); console.error('[LANCEDB] coverage computation failed (status stays unknown or ages):', e); })
+                .finally(() => { this.coverageInFlight.delete(key); });
+            this.coverageInFlight.set(key, task);
+        }
+        return hit ? { ...hit.value, ageMs: now - hit.at } : null;
+    }
+    public async whenCoverageIdle(): Promise<void> { while (this.coverageInFlight.size) await Promise.allSettled([...this.coverageInFlight.values()]); }
+
+    /** Counts/ids only, never content returned. identity null (no query vector): ONLY a scoped pending count, no scans, no legacy table.
+     * With an identity: exact id-level coverage. unprojected = scoped canonical ids NOT in that identity's projection table (orphan
+     * projection ids cannot hide a missing row). Id correspondence only: it does NOT prove a stored vector matches the row's CURRENT content.
+     * legacyUnprojectable = the legacy 'memory' table holds rows absent from memory_records_v2 AND inside the caller's owner scope (owner read from the
+     * row's own json, only for those legacy-only rows). Such rows are returned by text paths but never projected. No existence signal about other scopes. */
+    private async computeCoverage(identity: EmbeddingIdentity | null, scope: { ownerId?: string }): Promise<Omit<CoverageSnapshot, 'ageMs'>> {
+        await this.ensureInitialized();
+        if (!this.db) throw new Error('LanceDB is unavailable');
+        const filter = scopeSql(scope);
+        const scoped = filter !== 'true' ? filter : null;
+        if (!identity) return { pending: await this.countPendingEmbeddings(scoped ?? undefined), unprojected: null, legacyUnprojectable: null };
+        const idsOf = async (table: any, where: string | null, extra: string[] = []) => {
+            const total = await table.countRows();
+            let q = table.query();
+            if (where) q = q.where(where);
+            return (await q.select(['id', ...extra]).limit(Math.max(total, 1)).toArray()) as Array<{ id: string; embedding_state?: string }>;
+        };
+        const canon = this.table ? await this.withCurrentTable('memory_records_v2', () => idsOf(this.table, scoped, ['embedding_state'])) : [];
+        const pending = canon.filter(r => r.embedding_state === 'EMBEDDING_PENDING').length;
+        const name = this.vectorTableName(identity);
+        const projIds = new Set<string>();
+        if ((await this.db.tableNames()).includes(name)) for (const r of await idsOf(await this.db.openTable(name), scoped)) projIds.add(r.id);
+        let unprojected = 0;
+        for (const r of canon) if (!projIds.has(r.id)) unprojected++;
+        let legacyUnprojectable = false;
+        if (this.legacyTable) {
+            const allCanon = this.table ? new Set((await this.withCurrentTable('memory_records_v2', () => idsOf(this.table, null))).map(r => r.id)) : new Set<string>();
+            const legacyOnly = (await this.withCurrentTable('memory', () => idsOf(this.legacyTable, null))).map(r => r.id).filter(id => !allCanon.has(id));
+            for (let i = 0; i < legacyOnly.length && !legacyUnprojectable; i += 200) {
+                const list = legacyOnly.slice(i, i + 200).map(id => `'${id.replace(/'/g, "''")}'`).join(',');
+                const rows = await this.withCurrentTable('memory', async () => this.legacyTable!.query().where(`id IN (${list})`).select(['id', 'json_data']).limit(200).toArray());
+                for (const row of rows) {
+                    let owner: string | undefined;
+                    try { owner = (JSON.parse(row.json_data) as MemoryNode).ownerId; } catch { owner = undefined; }   // unreadable owner = treated as in scope (never hide)
+                    if (!scope.ownerId || !owner || owner === 'system' || owner === scope.ownerId) { legacyUnprojectable = true; break; }
+                }
+            }
+        }
+        return { pending, unprojected, legacyUnprojectable };
     }
     /** Engine selection happens once and is logged loudly: which engine, why, and what this machine offers. */
     private ensureAnnEngine(): boolean {
@@ -622,7 +706,7 @@ export class LanceDbService {
                 return current.query().where(scopeSql(scope)).fullTextSearch(textQuery).limit(limit * 3).toArray();
             });
             for (const row of rows) {
-                const node = JSON.parse(row.json_data) as MemoryNode;
+                const node = rowToNode(row);
                 if (inScope(node, scope)) nodes.set(node.id, node);
             }
         }
@@ -662,7 +746,7 @@ export class LanceDbService {
             for(let offset=0;offset<total;offset+=page){
                 const rows=await table.query().limit(page).offset(offset).toArray();
                 for(const row of rows){
-                    const node=JSON.parse(row.json_data) as MemoryNode;
+                    const node=rowToNode(row);
                     // Include all IDs before selecting tag so a v2 update can
                     // remove a tag present in the legacy row.
                     if(!excluded.has(node.id)&&tags.every(t=>node.tags.includes(t)))candidates.set(node.id,node);
@@ -695,7 +779,7 @@ export class LanceDbService {
                     if (!current) return [];
                     return current.query().limit(await current.countRows()).toArray();
                 });
-                for (const row of rows) { const node = JSON.parse(row.json_data); unique.set(node.id, node); }
+                for (const row of rows) { const node = rowToNode(row); unique.set(node.id, node); }
             }
             return [...unique.values()];
         } catch (e) {

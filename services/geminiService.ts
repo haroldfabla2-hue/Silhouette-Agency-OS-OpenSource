@@ -18,6 +18,7 @@ import { contextAssembler } from "./contextAssembler";
 import { localEmbeddingService } from "./localEmbeddingService";
 import { LOCAL_EMBEDDING_IDENTITY, geminiIdentity, type EmbeddingIdentity } from "./embeddingIdentity";
 import { quotaLedger } from './quotaLedger'; // [PR-K]
+import { registerEmbeddingResolver } from './embeddingResolverPort';
 
 
 
@@ -1338,6 +1339,11 @@ export const generateEmbeddingWithIdentity = async (text: string, opts?: { allow
         return localVector ? { vector: localVector, identity: LOCAL_EMBEDDING_IDENTITY } : null;
     }
 };
+registerEmbeddingResolver(generateEmbeddingWithIdentity, () => {
+    // Side-effect-free readiness for recovery decisions (lazy client creation only; no network call, no local model).
+    if (externalProvidersDisabled()) return { available: false, reason: 'EXTERNAL_PROVIDERS_DISABLED' };
+    return ensureClient() ? { available: true, reason: null } : { available: false, reason: 'NO_GEMINI_API_KEY' };
+});
 
 /** Current Gemini SDK client (null when no API key is configured). */
 export function getGeminiClient(): GoogleGenAI | null {
