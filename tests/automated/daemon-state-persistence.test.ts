@@ -1,100 +1,64 @@
 /**
- * Daemon state persistence: the state file must never be left truncated.
- *
- * Root fix pinned here (observed in prod: 42x "[DAEMON] Failed to load
- * state: Unexpected end of JSON input" after unclean process exits):
- *  1. saveState writes a tmp sibling, fsyncs, then renames over the state
- *     file - an exit mid-write leaves the previous good file intact.
- *  2. loadState quarantines an unreadable file (.corrupt-<ts>) instead of
- *     deleting it or warning on every boot.
+ * Production state helper contracts with real filesystem writes, NOT daemon
+ * startup/caller integration. Authored source only, not a test-result claim.
+ * No Redis/module mocks or mutation of UnifiedDaemon private fields.
+ * Actual daemon load/start/stop preservation remains a separate runtime gate.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
+import { afterEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { SerializedStateWriter } from '../../services/daemon/serializedStateWriter.js';
+import { admitDaemonState } from '../../services/daemon/daemonStateAdmission.js';
 
-vi.mock('../../services/redisClient', () => ({
-    redisClient: new Proxy({}, {
-        get: (_t, prop) => {
-            if (prop === 'isConnected' || prop === 'isMock') return false;
-            return async () => true;
-        }
-    })
-}));
-
-import { UnifiedDaemon } from '../../services/daemon/unifiedDaemon';
-
-const tmpDirs: string[] = [];
-afterEach(() => {
-    tmpDirs.splice(0).forEach(d => fs.rmSync(d, { recursive: true, force: true }));
+const directories: string[] = [];
+afterEach(async () => {
+    // Removes only directories created by this test, not original/user state.
+    for (const directory of directories.splice(0))
+        await fs.rm(directory, { recursive: true, force: true });
 });
-
-function freshDaemon() {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'daemon-state-'));
-    tmpDirs.push(dir);
-    const daemon = new UnifiedDaemon();
-    const stateFile = path.join(dir, 'daemon_state.json');
-    (daemon as any).STATE_FILE = stateFile;
-    (daemon as any).tasks = [{
-        name: 'ProbeTask',
-        intervalMs: 60_000,
-        enabled: true,
-        lastRun: 1729000000000,
-        runCount: 41,
-        errCount: 3,
-        execute: async () => {}
-    }];
-    return { daemon, stateFile, dir };
+async function fixture() {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'daemon-state-contract-'));
+    directories.push(directory);
+    const destination = path.join(directory, 'daemon_state.json');
+    return {directory, destination, writer: new SerializedStateWriter(destination)};
 }
+const originalState = () => ({tasks: {ProbeTask: {lastRun: 1729000000000, runCount: 41, errCount: 3}}, updatedAt: 0});
 
-describe('daemon state persistence (real fs)', () => {
-    it('save then load round-trips task stats', async () => {
-        const { daemon, stateFile } = freshDaemon();
-        await (daemon as any).saveState();
-
-        const second = new UnifiedDaemon();
-        (second as any).STATE_FILE = stateFile;
-        (second as any).tasks = [{
-            name: 'ProbeTask', intervalMs: 60_000, enabled: true, execute: async () => {}
-        }];
-        await (second as any).loadState();
-
-        const t = (second as any).tasks[0];
-        expect(t.lastRun).toBe(1729000000000);
-        expect(t.runCount).toBe(41);
-        expect(t.errCount).toBe(3);
+describe('daemon state production helpers (real fs, not daemon integration)', () => {
+    it('durable write and complete legacy admission round-trip all metadata', async () => {
+        const {writer, destination} = await fixture();
+        const state = originalState();
+        const receipt = await writer.write(JSON.stringify(state));
+        const admitted = admitDaemonState(await fs.readFile(destination, 'utf8'), ['ProbeTask']);
+        expect(receipt.fileSynced).toBe(true);
+        expect(receipt.directorySynced).toBe(true);
+        expect(admitted.updates).toEqual([{name: 'ProbeTask', ...state.tasks.ProbeTask}]);
     });
-
-    it('save leaves valid JSON and no tmp residue', async () => {
-        const { daemon, stateFile, dir } = freshDaemon();
-        await (daemon as any).saveState();
-        const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf-8'));
-        expect(parsed.tasks.ProbeTask.runCount).toBe(41);
-        expect(fs.existsSync(`${stateFile}.tmp`)).toBe(false);
-        expect(fs.readdirSync(dir).filter(f => f.endsWith('.tmp'))).toHaveLength(0);
+    it('successful write leaves parseable final state and no own temp residue', async () => {
+        const {writer, destination, directory} = await fixture();
+        await writer.write(JSON.stringify(originalState()));
+        expect(JSON.parse(await fs.readFile(destination, 'utf8')).tasks.ProbeTask.runCount).toBe(41);
+        expect(await fs.readdir(directory)).toEqual(['daemon_state.json']);
     });
-
-    it('a truncated state file is quarantined, never deleted, and boot proceeds', async () => {
-        const { daemon, stateFile, dir } = freshDaemon();
-        fs.writeFileSync(stateFile, '{"tasks":{"ProbeTask":{"lastRun":1729', 'utf-8'); // truncated mid-write
-        await (daemon as any).loadState(); // must not throw
-
-        expect(fs.existsSync(stateFile)).toBe(false);
-        const quarantined = fs.readdirSync(dir).filter(f => f.startsWith('daemon_state.json.corrupt-'));
-        expect(quarantined).toHaveLength(1);
-        const preserved = fs.readFileSync(path.join(dir, quarantined[0]), 'utf-8');
-        expect(preserved).toBe('{"tasks":{"ProbeTask":{"lastRun":1729');
-
-        // and the daemon recovers: next save writes a clean new state
-        await (daemon as any).saveState();
-        const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf-8'));
-        expect(parsed.tasks.ProbeTask.runCount).toBe(41);
+    it('truncated original rejects admission and stays byte-identical at original path', async () => {
+        const {destination, directory} = await fixture();
+        const original = '{"tasks":{"ProbeTask":{"lastRun":1729';
+        await fs.writeFile(destination, original, {flag: 'wx', mode: 0o600});
+        const bytes = await fs.readFile(destination);
+        expect(() => admitDaemonState(bytes.toString('utf8'), ['ProbeTask'])).toThrow();
+        expect(await fs.readFile(destination)).toEqual(bytes);
+        expect(await fs.readdir(directory)).toEqual(['daemon_state.json']);
+        // No call to writer after refusal. This proves parser/file preservation
+        // only, not the daemon capture fence or its actual caller propagation.
     });
-
-    it('source guard: state writes go through tmp + rename, no direct overwrite', () => {
-        const src = fs.readFileSync(path.resolve(__dirname, '../../services/daemon/unifiedDaemon.ts'), 'utf-8');
-        expect(src).not.toMatch(/writeFile\(this\.STATE_FILE/);
-        expect(src).toContain('${this.STATE_FILE}.tmp');
-        expect(src).toContain('.corrupt-');
+    it('internally consistent subset refuses admission without filling missing state from RAM', async () => {
+        const {destination} = await fixture();
+        const state = {...originalState(), schemaVersion: 1, roster: ['ProbeTask']};
+        await fs.writeFile(destination, JSON.stringify(state), {flag: 'wx', mode: 0o600});
+        const original = await fs.readFile(destination);
+        expect(() => admitDaemonState(original.toString('utf8'), ['ProbeTask', 'AnotherTask']))
+            .toThrow('DAEMON_STATE_CURRENT_ROSTER_INCOMPLETE');
+        expect(await fs.readFile(destination)).toEqual(original);
     });
 });
