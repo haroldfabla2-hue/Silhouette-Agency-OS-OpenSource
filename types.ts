@@ -726,6 +726,7 @@ export interface MemoryNode {
   decayHealth?: number;
   compressionLevel?: number;
   embeddingIdentity?: { model: string; version: string; dimension: number };
+  embeddingPending?: { reason: string; at: number }; // Why the vector projection was not made at write time; removed when projected. Additive, optional.
   embeddingVector?: Float32Array;
   ownerId?: string; // NEW: Agent-Specific Ownership
   affect?: { valence: number; activation: number; at: number }; // Affective tag at write time (additive, eternal-memory safe; functional model, NOT feelings)
