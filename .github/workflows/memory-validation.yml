@@ -1,0 +1,126 @@
+# CANDIDATE FOR REVIEW. NOT PUBLISHED. NOT EXECUTED. No result is claimed by this file.
+# Trigger: push to a dedicated branch only (no workflow_dispatch, so nothing is needed on main, no merge).
+# MEMORY CANDIDATE v12 harness. Delta vs run5/v3h: base 85985cdb (tree 400b13d1, same tree as cd0066be), manifest of memory files + memory-validate.sh, /base mount for the tsc delta, memory-validate.sh as entry.
+# Free by design: ONE job on the standard ubuntu-24.04 runner in a PUBLIC repo; no artifacts, cache, packages,
+# services, matrix, retries, larger runners. Docs: docs.github.com/en/billing/concepts/product-billing/github-actions
+name: memory-validation
+on:
+  push:
+    branches: ['validation/memory-**']
+permissions: {}
+concurrency: { group: memory-validation, cancel-in-progress: false }
+env:
+  BASE_COMMIT: 85985cdb91dc0a02b5be25808e02a546d2418f0a
+  BASE_TREE: 400b13d1ca7406c98e42c8d8c4975a4456bc1fb2
+  NODE_IMAGE: node:22.18.0-bookworm-slim@sha256:752ea8a2f758c34002a0461bd9f1cee4f9a3c36d48494586f60ffce1fc708e0e
+  REDIS_IMAGE: redis:7.2.13-bookworm@sha256:37aa82f9fdff30517603b2e2c5376b34b106d353c2b508262260d3bb0d2c21ba
+jobs:
+  validate:
+    # Execution guard: right repo, right actor, public repository at run time, dedicated branch.
+    if: >-
+      github.repository == 'haroldfabla2-hue/Silhouette-Agency-OS-OpenSource' &&
+      github.actor == 'haroldfabla2-hue' &&
+      github.event.repository.private == false &&
+      startsWith(github.ref, 'refs/heads/validation/memory-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+        with: { fetch-depth: 0, persist-credentials: false }
+
+      - name: Exact tree guard (git + sha256sum only, no product code)
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse "$BASE_COMMIT^{tree}")" = "$BASE_TREE" ]
+          git merge-base --is-ancestor "$BASE_COMMIT" HEAD
+          cat > "$RUNNER_TEMP/manifest.sha256" <<'MANIFEST'
+          00448203a7dc05c7467dd3eabb4c938a8d84b790730104be5ab14ca9da692915  scripts/validation/memory-validate.sh
+          7f86955eb2f054093d8beac1a7f8e87dd5cf2027628c37f94499c152743929e5  server/controllers/chatController.ts
+          29b1d53b96141b78166cb5e29613937d7d483bd769b2c300d69c33a6a362a626  server/gateway/wsGateway.ts
+          054cb166d3d378c5f6c6f53ebba1dc229246a7292b3dd3c2952c0bc6f3f7243a  server/routes/v1/memory.routes.ts
+          d2fe98b6b88682ce2aa2a736ee012717f763cad43414b1cb9a5f526245527281  services/continuumMemory.ts
+          3dc3c0be4ea1cc82cbe76e739a6eeac3987a7d40ff676de4cfbce75e4affb820  services/embeddingResolverPort.ts
+          784197afda08b86fc73180532fcac410cc432f9f3c3828cfae2c7aada61b948f  services/geminiService.ts
+          41c3faa1e59e1e0e542a012ee9da436bf1933e8cd112449b91800757ec568b9e  services/lancedbService.ts
+          c187130528d14be734c768c3f5c65a0940370308a6df42390790d01358d5c0b8  tests/automated/fase1-embeddings-honest.test.ts
+          9888d04b65a38373c1ad89d6815a17b0d524650382ef88141bb8d926582040b1  tests/automated/lancedb-coverage-ids.test.ts
+          e20f6d47871b7f56a4ab28662974ee19d672adfd30c668e4548991281b899bb9  tests/automated/memory-embedding-unavailable-cloud-only-nokey.test.ts
+          0bd02160fff1cae0cf70b7fdeeb3a2b629c8e83a20ff23fa64c1eacfb5477e65  tests/automated/memory-embedding-unavailable-providers-off.test.ts
+          2e7915ff21bbf1bc554e17fa5bc081df33b0877f3b7f4de32c04de56eadb376b  tests/real-process/memory-boot-order/entry.ts
+          21b83f3e6a1f372d9efad0320e14c92079e413c8c41aceed06d26bb6f425b7cf  tests/real-process/memory-boot-order/run.sh
+          d3968f781b8d668c8db9e41259ea9fbe500f5d9800dfb88d724271bc1485b8c0  tests/real-process/memory-reopen/entry.ts
+          b06e69a58d5770354263515d726d55cc103b9dfbedbf464b8ae67f8966826cea  tests/real-process/memory-reopen/run.sh
+          cbbdcc0fb8fde9304686ebad84c3e34f5eb4b23d5b602d7b29b22c516130e39b  tsconfig.memory-candidate.json
+          57d171b9c0448e87a2636516089bd6b8082a6d6626306fffdfd1435549761331  types.ts
+          MANIFEST
+          sed -i 's/^          //' "$RUNNER_TEMP/manifest.sha256"
+          cut -c67- "$RUNNER_TEMP/manifest.sha256" | sort > "$RUNNER_TEMP/allowed.txt"
+          echo ".github/workflows/memory-validation.yml" >> "$RUNNER_TEMP/allowed.txt"; sort -o "$RUNNER_TEMP/allowed.txt" "$RUNNER_TEMP/allowed.txt"
+          git diff --name-only "$BASE_COMMIT" HEAD | sort > "$RUNNER_TEMP/changed.txt"
+          diff "$RUNNER_TEMP/allowed.txt" "$RUNNER_TEMP/changed.txt"      # changed paths must be exactly the allowed set
+          sha256sum -c "$RUNNER_TEMP/manifest.sha256"
+          [ -z "$(git status --porcelain)" ]
+          echo "tree=$(git rev-parse HEAD^{tree}) head=$(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Workflow identity (git + sha256sum only, no product code)
+        run: |
+          set -euo pipefail
+          W=.github/workflows/memory-validation.yml
+          # The definition that runs for a push is the one in the pushed commit: assert it, then print what a reviewer can recompute from the reviewed file (sha256 and git blob id).
+          [ "$GITHUB_WORKFLOW_SHA" = "$(git rev-parse HEAD)" ]
+          { echo "workflow_file_sha256=$(sha256sum "$W" | cut -c1-64)"; echo "workflow_file_git_blob=$(git hash-object "$W")"; echo "tree_entry=$(git ls-tree HEAD "$W")"; echo "GITHUB_WORKFLOW_SHA=$GITHUB_WORKFLOW_SHA GITHUB_SHA=$GITHUB_SHA GITHUB_RUN_ID=$GITHUB_RUN_ID GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME GITHUB_WORKFLOW_REF=$GITHUB_WORKFLOW_REF"; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Dependencies (network ON; third-party install code only; no secrets; no product code)
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/deps"; mkdir -p "$D"; cp package.json package-lock.json "$D/"
+          docker run --name sil-deps --init --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            --memory 4g --pids-limit 1024 -e HOME=/tmp -e npm_config_cache=/tmp/npm -e PUPPETEER_SKIP_DOWNLOAD=true \
+            -e PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=true --tmpfs /tmp:size=2g,exec -v "$D:/d" -w /d "$NODE_IMAGE" \
+            sh -c 'npm ci --ignore-scripts && npm rebuild better-sqlite3 && ls node_modules/better-sqlite3/build/Release/*.node'
+          docker rm sil-deps
+          # Residual: only better-sqlite3 install script runs (explicit allowlist); its prebuilt binary download uses egress.
+
+      - name: Image (copy redis-server from a pinned official image; no apt)
+        run: |
+          set -euo pipefail
+          printf 'FROM %s\nCOPY --from=%s /usr/local/bin/redis-server /usr/local/bin/redis-server\nCOPY --from=%s /usr/lib/x86_64-linux-gnu/libssl.so.3 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/lib/x86_64-linux-gnu/\n' "$NODE_IMAGE" "$REDIS_IMAGE" "$REDIS_IMAGE" | docker build -t sil-val -
+          # Layer-inspected on 27 Nov: redis-server NEEDS libm, libssl.so.3, libcrypto.so.3, libc; node-slim has libc/libm only.
+          docker run --rm --network none sil-val sh -c 'cd / && printf "%s\n" "d0c7f7c99f0a1832746fb0741c3ebf45294d665ea0b6a1b9dc51edf5638b027f  /usr/local/bin/redis-server" "59d05945be216348714894906b60b8411e9d8dfdd414c38cb1024e3011bb9630  /usr/lib/x86_64-linux-gnu/libssl.so.3" "7c3c55df3d0972beaf53a784401711764aa764ad33c360e45bdc27e1c55a275b  /usr/lib/x86_64-linux-gnu/libcrypto.so.3" | sha256sum -c - && ldd /usr/local/bin/redis-server && ! ldd /usr/local/bin/redis-server | grep -q "not found" && redis-server --version'
+
+      - name: Read-only source copy (repo + node_modules), size-checked
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/src"; mkdir -p "$W"
+          mkdir -p "$RUNNER_TEMP/base"; git archive "$BASE_COMMIT" | tar -x -C "$RUNNER_TEMP/base"   # pristine base for the type-error delta
+          git ls-files -z | xargs -0 -I{} cp --parents {} "$W/"
+          cp -a "$RUNNER_TEMP/deps/node_modules" "$W/node_modules"
+          SZ=$(du -sm "$W" | cut -f1); echo "src_mb=$SZ"; [ "$SZ" -lt 3500 ]   # must fit the 4g tmpfs; the container re-checks with ENOSPC
+
+      - name: Validate (ALL product code, NO network)
+        run: |
+          set -uo pipefail
+          timeout --kill-after=20 2400 docker run --name sil-run --init --network none --read-only \
+            --tmpfs /tmp:size=768m,exec --tmpfs "/work:size=4g,exec,mode=0755,uid=$(id -u),gid=$(id -g)" \
+            --ulimit fsize=1073741824 --log-driver none \
+            --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --memory 11g --memory-swap 11g --pids-limit 1024 --cpus 2 \
+            -e HOME=/tmp -e NODE_OPTIONS=--max-old-space-size=4096 \
+            -v "$RUNNER_TEMP/src:/src:ro" -v "$RUNNER_TEMP/base:/base:ro" -w /work sil-val bash /src/scripts/validation/memory-validate.sh 2>&1 | tee "$RUNNER_TEMP/validate.log"
+          rc=${PIPESTATUS[0]}
+          { echo '### memory-validation'; echo "exit=$rc"; grep -E '^(->|==|interfaces|CapEff|external|overall|workdir|RESULT|tsc |FAIL|SILHOUETTE_INFERENCE_MODE|[0-9a-f]{64} )' "$RUNNER_TEMP/validate.log"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Container final state (always)
+        if: always()
+        run: |
+          set -uo pipefail
+          docker ps -a --format '{{.Names}} {{.Status}}'
+          if docker inspect sil-run >/dev/null 2>&1; then
+            docker inspect sil-run --format 'network={{.HostConfig.NetworkMode}} readonly={{.HostConfig.ReadonlyRootfs}} mem={{.HostConfig.Memory}} pids={{.HostConfig.PidsLimit}} user={{.Config.User}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' | tee "$RUNNER_TEMP/inspect.txt"
+            grep -q 'network=none' "$RUNNER_TEMP/inspect.txt" && grep -q 'readonly=true' "$RUNNER_TEMP/inspect.txt" && grep -q 'mem=11811160064' "$RUNNER_TEMP/inspect.txt" || { echo "INSPECT MISMATCH"; docker rm -f sil-run sil-deps 2>/dev/null; exit 1; }
+            cat "$RUNNER_TEMP/inspect.txt" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          docker rm -f sil-run sil-deps 2>/dev/null || true
+          test -z "$(docker ps -aq)" && echo "no containers left"
