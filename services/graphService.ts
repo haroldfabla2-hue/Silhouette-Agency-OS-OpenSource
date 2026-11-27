@@ -1219,17 +1219,24 @@ class GraphService {
         try {
             const content = `${concept.name}: ${concept.description || 'No description'}`;
 
-            // Generate embedding (try Gemini first, falls back to Local xenova/transformers).
-            // Demand-loaded: a static edge here boots geminiService's producer chain
-            // (contextAssembler -> orchestrator) for every mere import of this module,
-            // including the shutdown drain's close-only import.
-            const { generateEmbedding } = await import('./geminiService');
-            const embedding = await generateEmbedding(content);
-
-            if (!embedding) {
-                console.warn(`[GRAPH] ⚠️ No embedding generated for concept: ${concept.id}`);
-                return false;
+            // Existing row with identical content and tags: keep it exactly as it is. lancedbService.store() resets embedding_state to
+            // EMBEDDING_PENDING on every write, so re-syncing an unchanged concept would degrade a READY row for nothing.
+            const existing: any = await lancedbService.getNodeById(concept.id);
+            const wantedTags = [...(concept.tags || []), 'concept', 'neo4j-synced'];
+            const sameTags = !!existing && JSON.stringify([...(existing.tags || [])].sort()) === JSON.stringify([...wantedTags].sort());
+            if (existing && existing.content === content && sameTags) {
+                console.log(`[GRAPH] Concept already stored unchanged (content and tags), left as is: ${concept.name}`);
+                return true;
             }
+
+            // Strict identity, same policy as continuum: the real provider's vector with its true identity, or the concept is stored
+            // canonically as EMBEDDING_PENDING with an explicit reason. Never dropped, never a vector from a substituted model.
+            // Demand-loaded: a static edge to geminiService here boots its producer chain (contextAssembler -> orchestrator) for every mere import of this module.
+            const { resolveEmbeddingStrict, probeEmbeddingProvider, EmbeddingResolverNotReady } = await import('./embeddingResolverPort');
+            let embedded: Awaited<ReturnType<typeof resolveEmbeddingStrict>> = null;
+            let pendingReason: string | null = null;
+            try { embedded = await resolveEmbeddingStrict(content, { load: () => import('./geminiService') }); }
+            catch (e) { if (e instanceof EmbeddingResolverNotReady) pendingReason = e.code; else throw e; }
 
             // Create MemoryNode representation
             const memoryNode: MemoryNode = {
@@ -1246,8 +1253,13 @@ class GraphService {
                 compressionLevel: 0
             };
 
-            await lancedbService.store(memoryNode, embedding);
-            console.log(`[GRAPH] 🔗→📊 Synced concept to VectorStore: ${concept.name}`);
+            if (embedded) memoryNode.embeddingIdentity = embedded.identity;
+            else {
+                if (!pendingReason) { const pr = probeEmbeddingProvider(); pendingReason = pr.ready ? 'PROVIDER_RETURNED_NO_VECTOR' : (pr.reason ?? 'PROVIDER_UNAVAILABLE'); }
+                memoryNode.embeddingPending = { reason: pendingReason, at: Date.now() };
+            }
+            await lancedbService.store(memoryNode, embedded?.vector);
+            console.log(`[GRAPH] 🔗→📊 Synced concept to VectorStore: ${concept.name}${embedded ? '' : ' (EMBEDDING_PENDING: ' + pendingReason + ')'}`);
             return true;
 
         } catch (e) {

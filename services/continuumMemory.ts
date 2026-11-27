@@ -9,6 +9,18 @@ import { fuseMemories, inScope, scopeSql, type MemoryScope } from './memoryRetri
 import { activation, selectSleepBatch } from './memoryCognition';
 import { memoryTransitions, isOutstandingTransition } from './memoryTransitions';
 import { quotaLedger, QuotaLedger } from './quotaLedger';
+import { resolveEmbeddingStrict as resolveStrict, EmbeddingResolverNotReady, probeEmbeddingProvider, onEmbeddingResolverRegistered, type EmbeddingResult } from './embeddingResolverPort';
+// Side-effect load only (registers the provider); exports are never destructured, so a partially evaluated module cannot produce a TypeError.
+/** Per-call retrieval mode so a presenter can say whether memory was searched semantically. Additive: search()/retrieve() keep returning nodes. */
+/** mode 'semantic' only when a query vector was produced, EVERY vector list ran without error, and the identity's projection covers
+ * (by exact id) every canonical row in the caller's owner scope (unprojected 0, pending 0, no legacy-only rows IN THAT SCOPE), as of a snapshot no older than 60 s
+ * (coverageAgeMs says how old the numbers are). Unknown (cold) or older coverage is NEVER 'semantic' (COVERAGE_UNKNOWN / COVERAGE_STALE);
+ * all vector lists failing is 'lexical-only', some failing is 'semantic-partial'.
+ * pendingRows and unprojectedUnderCurrentIdentity are COUNTS limited to the caller's owner scope (own + 'system'); tag filters are not applied.
+ * unprojectedUnderCurrentIdentity includes pending rows plus rows READY only under another identity; null = unknown. */
+export interface RetrievalStatus { mode: 'semantic' | 'semantic-partial' | 'lexical-only'; reason: string | null; pendingRows: number | null; unprojectedUnderCurrentIdentity: number | null; legacyUnprojectable: boolean | null; coverageAgeMs: number | null }
+const loadEmbeddingProvider = () => import('./geminiService');
+const resolveEmbeddingStrict = (text: string, opts?: { preReserved?: boolean }) => resolveStrict(text, { ...opts, load: loadEmbeddingProvider });
 import { DEFAULT_GEMINI_EMBEDDING_MODEL } from './llm/defaultModels';
 import { introspection } from './introspectionEngine';
 import { redisClient } from './redisClient';
@@ -252,6 +264,7 @@ class ContinuumMemorySystem {
         // crashed CI intermittently. Disk/journal recovery never depended on
         // Redis availability.
         registerContinuumPersistenceClose(() => this.closePersistence());
+        onEmbeddingResolverRegistered(() => this.scheduleRecoveryAfterResolverReady());
         this.hydration = this.loadSnapshot().then(() => { this.hydrationState = 'ready'; }, error => {
             this.hydrationState = 'failed'; this.hydrationError = error; throw error;
         });
@@ -686,12 +699,21 @@ class ContinuumMemorySystem {
                 // and identity was labeled from an env var instead of the actual
                 // provider. Now one resolver returns vector + the identity that
                 // truly produced it; lancedbService.store projects per identity.
-                const { generateEmbeddingWithIdentity } = await import('./geminiService');
-                const embedded = await generateEmbeddingWithIdentity(content);
+                // Strict identity (same policy as backfill): a vector from a different/local model is never substituted.
+                // Not-ready or no provider => canonical row stays EMBEDDING_PENDING with an explicit, counted reason.
+                let embedded: EmbeddingResult | null = null;
+                let pendingReason: string | null = null;
+                try { embedded = await resolveEmbeddingStrict(content); }
+                catch (e) { if (e instanceof EmbeddingResolverNotReady) pendingReason = e.code; else throw e; }
                 if (embedded) nodeToStore.embeddingIdentity = embedded.identity;
+                else {
+                    if (!pendingReason) { const p = probeEmbeddingProvider(); pendingReason = p.ready ? 'PROVIDER_RETURNED_NO_VECTOR' : (p.reason ?? 'PROVIDER_UNAVAILABLE'); }
+                    nodeToStore.embeddingPending = { reason: pendingReason, at: Date.now() }; // persisted with the row (json_data), survives restart
+                }
                 await lancedbService.store(nodeToStore, embedded?.vector); // Canonical copy + automatic per-identity projection.
                 if (!embedded) {
-                    console.warn("[CONTINUUM] No embedding provider available; stored canonically without vector (text search only).");
+                    this.embeddingPath.pendingWrites++; this.embeddingPath.lastReason = pendingReason;
+                    console.warn(`[CONTINUUM] Embedding ${pendingReason}; stored canonically as EMBEDDING_PENDING (backfill will project it; text search only until then).`);
                 } else if (embedded.identity.dimension === 768) {
                     // Optional dual-write: Qdrant only when actually connected
                     // AND the vector meets its 768-dim requirement. Qdrant is
@@ -827,8 +849,12 @@ class ContinuumMemorySystem {
     }
 
     public async retrieve(query: string, filterTag?: string, agentId?: string): Promise<MemoryNode[]> {
+        return (await this.retrieveWithStatus(query, filterTag, agentId)).nodes;
+    }
+    public async retrieveWithStatus(query: string, filterTag?: string, agentId?: string): Promise<{ nodes: MemoryNode[]; status: RetrievalStatus }> {
         // Use the new Universal Search to get candidates from all tiers (RAM + LanceDB + Qdrant)
-        let candidates = await this.search(query, { ownerId: agentId, tag: filterTag });
+        const found = await this.searchWithStatus(query, { ownerId: agentId, tag: filterTag });
+        let candidates = found.nodes;
 
         // Apply strict filters
         candidates = candidates.filter(n => {
@@ -848,7 +874,7 @@ class ContinuumMemorySystem {
         // access, provenance). Eternal-memory safe: reorders ONLY — every
         // candidate is returned; superseded nodes are demoted, never removed.
         const { rankByValue } = await import('./memory/valueRanking');
-        return rankByValue(candidates, Date.now());
+        return { nodes: rankByValue(candidates, Date.now()), status: found.status };
     }
 
     /**
@@ -1195,6 +1221,29 @@ class ContinuumMemorySystem {
         this.writeRevision++;
     }
 
+    /** Additive, honest counters for the embedding path (not a claim of semantic quality). */
+    private embeddingPath: { pendingWrites: number; semanticUnavailableSearches: number; lastReason: string | null;
+        searchesByMode: Record<'semantic' | 'semantic-partial' | 'lexical-only', number>; lastRetrieval: { mode: string; reason: string | null; at: number } | null } =
+        { pendingWrites: 0, semanticUnavailableSearches: 0, lastReason: null, searchesByMode: { semantic: 0, 'semantic-partial': 0, 'lexical-only': 0 }, lastRetrieval: null };
+    /** Read-only observable state for internal callers and health views (counters since process start; no side effects). */
+    public getEmbeddingPathStatus() { return { ...this.embeddingPath, searchesByMode: { ...this.embeddingPath.searchesByMode }, lastRetrieval: this.embeddingPath.lastRetrieval ? { ...this.embeddingPath.lastRetrieval } : null }; }
+
+    private recoveryScheduled = false;
+    /** One governed backfill pass after the resolver registers, only if this process already left rows pending.
+     * Never runs inside module evaluation (timer), never re-enters (flag), respects close, and the pass itself
+     * probes real provider readiness before reserving any quota. */
+    private scheduleRecoveryAfterResolverReady(): void {
+        if (this.recoveryScheduled || this.persistenceClosing || this.embeddingPath.pendingWrites === 0) return;
+        this.recoveryScheduled = true;
+        const timer = setTimeout(async () => {
+            this.recoveryScheduled = false;
+            if (this.persistenceClosing) return;
+            try { await this.maybeRunEmbeddingBackfill(); }
+            catch (e) { console.error('[CONTINUUM] Post-registration embedding backfill failed:', e); }
+        }, 1000);
+        timer.unref?.();
+    }
+
     public async getStats() {
         await this.ready();
         const now = Date.now();
@@ -1321,11 +1370,17 @@ class ContinuumMemorySystem {
         }
     }
     public async search(query: string, scope: MemoryScope = {}): Promise<MemoryNode[]> {
+        return (await this.searchWithStatus(query, scope)).nodes;
+    }
+    public async searchWithStatus(query: string, scope: MemoryScope = {}): Promise<{ nodes: MemoryNode[]; status: RetrievalStatus }> {
+        let mode: RetrievalStatus['mode'] = 'lexical-only';
+        let statusReason: string | null = null;
+        let identityUsed: EmbeddingResult['identity'] | null = null;
         await this.hydration;
         const lists: MemoryNode[][] = [];
 
         // [ROOT CAUSE FIX] Defensive Guard
-        if (!query || typeof query !== 'string') return [];
+        if (!query || typeof query !== 'string') return { nodes: [], status: { mode, reason: 'EMPTY_QUERY', pendingRows: null, unprojectedUnderCurrentIdentity: null, legacyUnprojectable: null, coverageAgeMs: null } };
 
 
         // [FIX 2026-02] Use working directly (ultraShort/short are aliases to same array)
@@ -1348,15 +1403,25 @@ class ContinuumMemorySystem {
             // and query identities diverge again. Qdrant is queried only when
             // actually connected and the dimension matches its 768 requirement.
             const { vectorMemory } = await import('./vectorMemoryService');
-            const geminiMod = await import('./geminiService');
-            const embedWithIdentity = geminiMod.geminiService?.generateEmbeddingWithIdentity || geminiMod.generateEmbeddingWithIdentity;
-            const embedded = typeof embedWithIdentity === 'function' ? await embedWithIdentity(query) : null;
+            let embedded: EmbeddingResult | null = null;
+            try { embedded = await resolveEmbeddingStrict(query); }
+            catch (e) { if (e instanceof EmbeddingResolverNotReady) { this.embeddingPath.lastReason = e.code; statusReason = e.code; } else throw e; }
+            if (!embedded) {
+                this.embeddingPath.semanticUnavailableSearches++;
+                if (!statusReason) { const p = probeEmbeddingProvider(); statusReason = p.ready ? 'PROVIDER_RETURNED_NO_VECTOR' : (p.reason ?? 'PROVIDER_UNAVAILABLE'); }
+            }
 
             if (embedded) {
                 console.log(`[CONTINUUM] Semantic search via ${embedded.identity.model} (${embedded.identity.dimension}d)`);
-                lists.push((await lancedbService.search(embedded.vector, 50, scopeSql(scope), embedded.identity)).filter(n => inScope(n, scope)));
+                identityUsed = embedded.identity;
+                let vectorOk = 0, vectorFailed = 0;   // each vector list is counted: a success with 0 results is a success
+                try {
+                    lists.push((await lancedbService.search(embedded.vector, 50, scopeSql(scope), embedded.identity)).filter(n => inScope(n, scope)));
+                    vectorOk++;
+                } catch (e) { vectorFailed++; console.error('[CONTINUUM] LanceDB vector search failed:', e); }
 
                 if (embedded.identity.dimension === 768 && vectorMemory.isReady()) {
+                  try {
                     const deepVectors = await vectorMemory.searchMemory(embedded.vector, 50, scope.ownerId ? { ownerId: scope.ownerId } : undefined);
                     const deepNodes = deepVectors.map(v => ({
                         ...v.payload,
@@ -1372,17 +1437,39 @@ class ContinuumMemorySystem {
                         compressionLevel: 0
                     }));
                     lists.push(deepNodes.filter(n => inScope(n, scope)));
+                    vectorOk++;
+                  } catch (e) { vectorFailed++; console.error('[CONTINUUM] Qdrant vector search failed:', e); }
                 }
+                if (vectorOk === 0) { mode = 'lexical-only'; statusReason = 'SEARCH_FAILED'; }
+                else { mode = 'semantic'; if (vectorFailed > 0) { mode = 'semantic-partial'; statusReason = 'SEARCH_FAILED'; } }
             } else {
                 console.warn("[CONTINUUM] Embedding UNAVAILABLE (no provider configured or provider error) - deep memory served by text search only.");
             }
 
         } catch (e) {
             console.error("[CONTINUUM] Search failed:", e);
+            statusReason = 'SEARCH_FAILED';
+            if (mode === 'semantic') mode = 'semantic-partial';
         }
 
         // Deduplicate by ID
-        return structuredClone(fuseMemories(lists.map(list => list.sort((a, b) => activation(b).score - activation(a).score)), query));
+        // Hot path: cache read only (no I/O). Cold or stale cache = UNKNOWN, never a clean 'semantic'.
+        const snap = lancedbService.coverageSnapshot(identityUsed, { ownerId: scope.ownerId });
+        const pendingRows: number | null = snap ? snap.pending : null;
+        const unprojected: number | null = snap ? snap.unprojected : null;
+        const legacyUnprojectable: boolean | null = snap ? snap.legacyUnprojectable : null;
+        const coverageAgeMs: number | null = snap ? snap.ageMs : null;
+        if (mode === 'semantic') {
+            if (!snap || unprojected === null) { mode = 'semantic-partial'; statusReason = statusReason ?? 'COVERAGE_UNKNOWN'; }
+            else if (snap.ageMs > 60_000) { mode = 'semantic-partial'; statusReason = statusReason ?? 'COVERAGE_STALE'; }
+            else if (unprojected > 0 || pendingRows! > 0) { mode = 'semantic-partial'; statusReason = statusReason ?? 'UNPROJECTED_ROWS'; }
+            else if (legacyUnprojectable) { mode = 'semantic-partial'; statusReason = statusReason ?? 'LEGACY_ROWS_NOT_PROJECTABLE'; }
+        }
+        const status: RetrievalStatus = { mode, reason: statusReason, pendingRows, unprojectedUnderCurrentIdentity: unprojected, legacyUnprojectable, coverageAgeMs };
+        // Observable state, no side effects: in-memory counters only (no incident, no SQLite write, nothing a repair loop can react to).
+        this.embeddingPath.searchesByMode[mode]++;
+        this.embeddingPath.lastRetrieval = { mode, reason: statusReason, at: Date.now() };
+        return { nodes: structuredClone(fuseMemories(lists.map(list => list.sort((a, b) => activation(b).score - activation(a).score)), query)), status };
     }
     /**
      * [NATIVE-RECOVERY] Native embedding-backfill scheduler, gated on the
@@ -1393,8 +1480,9 @@ class ContinuumMemorySystem {
      */
     public async maybeRunEmbeddingBackfill(
         ledger: QuotaLedger = quotaLedger,
-        runBackfill: (limit: number) => Promise<{ projected: number; failed: number }> = (l) => this.backfillMemoryEmbeddings(l),
-    ): Promise<{ ran: boolean; reason?: string; projected?: number; failed?: number }> {
+        injectedRunner?: (limit: number) => Promise<{ projected: number; failed: number; skipped?: number }>,
+    ): Promise<{ ran: boolean; reason?: string; projected?: number; failed?: number; failureReasons?: Record<string, number> }> {
+        const runBackfill = injectedRunner ?? ((l: number) => this.backfillMemoryEmbeddings(l));
         return this.mutate(async () => {
         // [QUOTA-COOLDOWN] Real provider 429 (RetryInfo) outranks the local
         // ledger: skip the pass without burning calls or spamming incidents.
@@ -1409,6 +1497,15 @@ class ContinuumMemorySystem {
                 `local daily budget spent for gemini:${DEFAULT_GEMINI_EMBEDDING_MODEL} (${status.used}/${status.budget} attempts, day ${status.day}). Pending embeddings are retained and retried after quota reset.`);
             return { ran: false, reason: `quota budget spent (${status.used}/${status.budget}, day ${status.day})` };
         }
+        // Real readiness BEFORE any quota is reserved (after the budget-spent check, which is true regardless): resolver registered and provider able to answer.
+        // Pending rows with nothing to do them is not a provider failure. An injected runner owns its own readiness.
+        let pendingCount: number | null = null;
+        if (!injectedRunner) {
+            const probe = probeEmbeddingProvider();
+            if (!probe.ready) return { ran: false, reason: `embedding provider not ready (${probe.reason}); pending rows retained, no quota reserved` };
+            pendingCount = (await lancedbService.pendingEmbeddings(50)).length;
+            if (pendingCount === 0) return { ran: false, reason: 'no pending embedding rows' };
+        }
         // [BACKFILL-GOVERNOR] Budget-aware pacing: the backfill shares the
         // daily budget with LIVE writes/searches (new memories must always
         // embed). Without a reserve, a large backlog alone can drain the
@@ -1421,7 +1518,7 @@ class ContinuumMemorySystem {
         // backfill path then skips per-item ledger recording (preReserved)
         // so attempts are counted exactly once, failures included.
         const reserve = Number(process.env.BACKFILL_LIVE_RESERVE ?? Math.ceil(status.budget * 0.2));
-        const batchLimit = Math.min(50, Math.max(0, status.budget - status.used - reserve));
+        const batchLimit = Math.min(pendingCount ?? 50, 50, Math.max(0, status.budget - status.used - reserve));
         if (batchLimit <= 0) {
             incidentRegistry.recordIncident('continuum-embeddings', 'error', 'embedding backfill blocked by quota budget',
                 `daily headroom reserved for live writes (${status.used}/${status.budget} used, reserve ${reserve}, day ${status.day}). Pending embeddings are retained and retried after quota reset.`);
@@ -1436,7 +1533,7 @@ class ContinuumMemorySystem {
             incidentRegistry.resolveIncidents('continuum-embeddings', 'error');
         } else if (result.failed > 0) {
             incidentRegistry.recordIncident('continuum-embeddings', 'error', 'embedding backfill pass failed',
-                'provider rejected every attempt this pass; pending rows retained for the next pass');
+                `no vector produced this pass (${JSON.stringify((result as any).failureReasons ?? {})}); pending rows retained for the next pass`);
         }
         return { ran: true, ...result };
     
@@ -1450,27 +1547,30 @@ class ContinuumMemorySystem {
      * backfilled and new vectors share one identity space. Failures stay
      * EMBEDDING_PENDING and are retried on the next pass.
      */
-    public async backfillMemoryEmbeddings(limit = 50): Promise<{ projected: number; failed: number }> {
+    public async backfillMemoryEmbeddings(limit = 50): Promise<{ projected: number; failed: number; skipped: number; failureReasons: Record<string, number> }> {
         return this.mutate(async () => {
         if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error('Invalid backfill limit');
-        const { generateEmbeddingWithIdentity } = await import('./geminiService');
         const pending = await lancedbService.pendingEmbeddings(limit);
-        let projected = 0, failed = 0;
+        let projected = 0, failed = 0, skipped = 0;
+        const failureReasons: Record<string, number> = {};
+        const note = (r: string) => { failureReasons[r] = (failureReasons[r] || 0) + 1; };
         for (const node of pending) {
             try {
                 // preReserved: the governor already counted this batch
                 // atomically; per-item recording would double-count.
-                const embedded = await generateEmbeddingWithIdentity(node.content, { allowFallbackIdentity: false, preReserved: true });
-                if (!embedded) { failed++; continue; }
-                await lancedbService.projectEmbedding(node, embedded.vector, embedded.identity);
-                projected++;
+                const embedded = await resolveEmbeddingStrict(node.content, { preReserved: true });
+                if (!embedded) { failed++; note(probeEmbeddingProvider().reason ?? 'PROVIDER_RETURNED_NO_VECTOR'); continue; }
+                // 'skipped' = nothing was written / the row is not READY (changed or deleted while embedding): NOT counted as projected; it stays PENDING.
+                // The provider attempt was already reserved and is consumed either way (declared cost).
+                const outcome = await lancedbService.projectEmbedding(node, embedded.vector, embedded.identity);
+                if (outcome === 'written') projected++; else skipped++;
             } catch (error: any) {
-                failed++;
+                failed++; note(error instanceof EmbeddingResolverNotReady ? error.code : 'ERROR');
                 console.warn(`[CONTINUUM] Backfill failed for ${node.id} (stays pending):`, error?.message || error);
             }
         }
-        if (projected || failed) console.log(`[CONTINUUM] Embedding backfill: ${projected} projected, ${failed} failed.`);
-        return { projected, failed };
+        if (projected || failed || skipped) console.log(`[CONTINUUM] Embedding backfill: ${projected} projected, ${failed} failed, ${skipped} skipped (row changed or deleted while embedding; stays pending).`);
+        return { projected, failed, skipped, failureReasons };
     
         });
     }

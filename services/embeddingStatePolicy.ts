@@ -1,0 +1,59 @@
+// Pure decisions about the embedding state of a canonical memory row. No I/O, no model, no vectors are created here.
+// Why: lancedbService.toRecord used to stamp EMBEDDING_PENDING on EVERY write, so re-storing an unchanged READY row (graph re-sync, janitor upsert,
+// recall bookkeeping, promotion) degraded it to PENDING for nothing, and a CONTENT or OWNER change left an old projection that still ranked results
+// (the projection row carries the owner and the ANN index filters by it, so owner is part of coherence, not only content).
+
+export type PriorRow = { embedding_state?: string | null; content?: string | null; ownerId?: string | null } | null | undefined;
+export const normalizeOwner = (o: unknown): string => (typeof o === 'string' && o.length ? o : 'system');
+
+/** State for the canonical row being written.
+ *  - A write that carries a projectable vector is PENDING here: projectEmbedding flips it to READY after the projection row is written.
+ *  - READY is kept only when the stored row is READY AND its content AND owner are exactly the incoming ones (the existing projection was made from this
+ *    text, under this owner). A prior row whose owner is unreadable never keeps READY.
+ *  - Everything else (new row, PENDING row, changed content or owner, unknown state, prior unknown because its read failed) is PENDING. READY is never invented. */
+export function nextEmbeddingState(prior: PriorRow, incoming: { content: string; ownerId?: string | null }, writeCarriesProjectableVector: boolean): 'READY' | 'EMBEDDING_PENDING' {
+    if (writeCarriesProjectableVector) return 'EMBEDDING_PENDING';
+    if (prior && prior.embedding_state === 'READY' && typeof prior.content === 'string' && prior.content === incoming.content
+        && typeof prior.ownerId === 'string' && normalizeOwner(prior.ownerId) === normalizeOwner(incoming.ownerId)) return 'READY';
+    return 'EMBEDDING_PENDING';
+}
+
+/** Does a projection row describe the CURRENT canonical row? Content comes from the projection's json_data (written by projectEmbedding from the node at
+ *  projection time); the owner from the projection's own ownerId column. 'mismatch' is PROVEN staleness (readable content differs, or a readable owner differs).
+ *  'unverifiable' (nothing readable to compare) is never treated as stale. */
+export function projectionMatchesRow(proj: { json_data?: unknown; ownerId?: unknown }, current: { content: string; ownerId?: string | null }): 'match' | 'mismatch' | 'unverifiable' {
+    let contentResult: 'match' | 'mismatch' | 'unverifiable' = 'unverifiable';
+    if (typeof proj.json_data === 'string') {
+        try { const p = JSON.parse(proj.json_data); if (p && typeof p.content === 'string') contentResult = p.content === current.content ? 'match' : 'mismatch'; } catch { /* unreadable */ }
+    }
+    let ownerResult: 'match' | 'mismatch' | 'unverifiable' = 'unverifiable';
+    if (typeof proj.ownerId === 'string') ownerResult = normalizeOwner(proj.ownerId) === normalizeOwner(current.ownerId) ? 'match' : 'mismatch';
+    if (contentResult === 'mismatch' || ownerResult === 'mismatch') return 'mismatch';
+    return contentResult === 'match' || ownerResult === 'match' ? 'match' : 'unverifiable';
+}
+/** Kept for callers/tests that compare content only. */
+export function projectionMatchesContent(projectionJson: unknown, currentContent: string): 'match' | 'mismatch' | 'unverifiable' {
+    return projectionMatchesRow({ json_data: projectionJson }, { content: currentContent });
+}
+
+/** After a projection (embedded from `projected`) is written, may the canonical row be flipped to READY? Only if the canonical row is STILL that exact
+ *  content and owner. If the row changed (or vanished) while the embedding was in flight, the flip is refused: the row stays PENDING and the backfill
+ *  (which takes PENDING rows) re-embeds the current text; the stale projection is excluded from semantic hits meanwhile. */
+export function canFlipReady(current: { content?: string | null; ownerId?: string | null } | null | undefined, projected: { content: string; ownerId?: string | null }): boolean {
+    return !!current && typeof current.content === 'string' && current.content === projected.content && normalizeOwner(current.ownerId) === normalizeOwner(projected.ownerId);
+}
+
+/** When READY is kept and the incoming node lacks an embeddingIdentity, the stored identity (read from the prior canonical json) is carried over, so the
+ *  canonical json never loses the identity of a projection that is still valid. Returns the identity to add, or null. */
+export function identityToCarryOver(incoming: { embeddingIdentity?: unknown }, priorJson: unknown): unknown | null {
+    if (incoming.embeddingIdentity || typeof priorJson !== 'string') return null;
+    try { const p = JSON.parse(priorJson); return p && p.embeddingIdentity ? p.embeddingIdentity : null; } catch { return null; }
+}
+
+/** Owner scope of a vector search ('string' = the recognised owner-scope filter, i.e. that owner plus 'system'; undefined/null = no checkable scope).
+ *  A hit is the CURRENT canonical row, so its CURRENT owner must be inside the scope. Unknown scopes are not enforced here (the SQL filter already was). */
+export function scopeAllows(scope: string | null | undefined, ownerId: string | null | undefined): boolean {
+    if (typeof scope !== 'string') return true;
+    const o = normalizeOwner(ownerId);
+    return o === scope || o === 'system';
+}

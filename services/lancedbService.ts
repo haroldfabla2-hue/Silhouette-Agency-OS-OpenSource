@@ -17,6 +17,8 @@ import { selectVectorEngine, probeVectorEnvironment, AnnIndex, type UsearchModul
 import Database from 'better-sqlite3';
 import { Schema, Field, FixedSizeList, Float32, Utf8, Float64 } from 'apache-arrow';
 
+import { nextEmbeddingState, projectionMatchesRow, canFlipReady, identityToCarryOver, scopeAllows } from './embeddingStatePolicy';
+
 function adjustVectorDimension(vector: number[], targetDim: number = DEFAULT_DIMENSIONS): number[] {
     if (!validEmbedding(vector, { model: 'knowledge', version: '1', dimension: targetDim })) {
         throw new Error('Invalid embedding: dimension, finite values and nonzero magnitude required');
@@ -46,6 +48,17 @@ function knowledgeSchema(): Schema {
     ]);
 }
 
+/** ageMs = age of the numbers (they are as of that moment). unprojected null = identity unknown. legacyUnprojectable null = not computed (identity unknown). */
+/** 'written' = the projection was written AND the canonical row is READY. 'skipped' = the row is NOT READY after this call (it changed or vanished while the
+ * embedding was in flight, so nothing was written, or the READY flip was refused); it stays/is PENDING for the next backfill pass. Never a success. */
+export type ProjectionOutcome = 'written' | 'skipped';
+export interface CoverageSnapshot { pending: number; unprojected: number | null; legacyUnprojectable: boolean | null; ageMs: number }
+/** Single row -> node mapper. The pending marker is meaningful only while the row IS pending: canonical json_data is never rewritten on projection, so a READY row can still carry a stale marker. */
+function rowToNode(row: any): MemoryNode {
+    const node = JSON.parse(row.json_data) as MemoryNode;
+    if (row.embedding_state !== undefined && row.embedding_state !== 'EMBEDDING_PENDING' && node.embeddingPending) delete node.embeddingPending;
+    return node;
+}
 export class LanceDbService {
     private annStatus: ReturnType<typeof selectVectorEngine> | null = null;
     private annModule: UsearchModule | null = null;
@@ -172,7 +185,14 @@ export class LanceDbService {
         }
     }
 
+    /** Serialized with canonical writes and projections (same queue), so a projection can no longer be written AFTER the delete of its row (orphan vector).
+     * Deletes exactly what it did before (the row in both tables and its ANN entries); nothing extra is removed. Not called from inside the queue. */
     public async deleteNode(id: string): Promise<boolean> {
+        const op = this.writeQueue.then(() => this.deleteNodeLocked(id));
+        this.writeQueue = op.then(() => undefined, () => undefined);
+        return op;
+    }
+    private async deleteNodeLocked(id: string): Promise<boolean> {
         if (!this.table) await this.init();
         if (!this.table && !this.legacyTable) return false;
         try {
@@ -200,11 +220,40 @@ export class LanceDbService {
         return operation;
     }
 
-    private toRecord(node: MemoryNode, json?: string) {
+    /** Stored (state, content, owner, prior canonical json) of canonical rows, read in bounded batches (PRIOR_ROWS_BATCH ids per query).
+     * Called inside the serialized write path, so no other write interleaves in this process. A failed read NEVER blocks the write: the prior state is then
+     * unknown, which the policy treats as PENDING (the memory is saved; READY is never invented). */
+    private static readonly PRIOR_ROWS_BATCH = 200;
+    private async priorRows(ids: string[]): Promise<Map<string, { embedding_state?: string; content?: string; ownerId?: string; json_data?: string }>> {
+        const out = new Map<string, { embedding_state?: string; content?: string; ownerId?: string; json_data?: string }>();
+        if (!this.table || !ids.length) return out;
+        try {
+            for (let i = 0; i < ids.length; i += LanceDbService.PRIOR_ROWS_BATCH) {
+                const chunk = ids.slice(i, i + LanceDbService.PRIOR_ROWS_BATCH);
+                const quoted = chunk.map(id => `'${id.replace(/'/g, "''")}'`).join(', ');
+                const rows = await this.withCurrentTable('memory_records_v2', () => this.table!.query().where(`id IN (${quoted})`).select(['id', 'embedding_state', 'content', 'ownerId', 'json_data']).limit(chunk.length * 2).toArray());
+                for (const r of rows as any[]) out.set(r.id, { embedding_state: r.embedding_state, content: r.content, ownerId: r.ownerId, json_data: r.json_data });
+            }
+        } catch (e) {
+            console.warn(`[LANCEDB] prior row state unreadable (${(e as Error).message}); writing with prior state unknown (rows stay EMBEDDING_PENDING, nothing is dropped)`);
+            return new Map();
+        }
+        return out;
+    }
+    /** Canonical json for the write. A READY row kept READY must not carry the pending marker (rowToNode strips it for READY rows, and the read-back checksum
+     * compares the stripped form) and keeps the identity of its still-valid projection when the incoming node does not carry one. */
+    private jsonFor(node: MemoryNode, state: 'READY' | 'EMBEDDING_PENDING', priorJson?: string): string {
+        if (state !== 'READY') return JSON.stringify(node);
+        const { embeddingPending: _drop, ...rest } = node as MemoryNode & { embeddingPending?: unknown };
+        const carried = identityToCarryOver(rest, priorJson);
+        return JSON.stringify(carried ? { ...rest, embeddingIdentity: carried } : rest);
+    }
+
+    private toRecord(node: MemoryNode, json?: string, state: 'READY' | 'EMBEDDING_PENDING' = 'EMBEDDING_PENDING') {
         const jsonData = json ?? JSON.stringify(node);
         return {
             id: node.id,
-            embedding_state: 'EMBEDDING_PENDING',
+            embedding_state: state,
             content: node.content,
             originalContent: node.originalContent || '',
             tags: node.tags.length ? node.tags : [''],
@@ -283,7 +332,8 @@ export class LanceDbService {
         await this.ensureInitialized();
         if (!this.db) throw new Error('LanceDB is unavailable');
         if (nodes.length === 0) return { ok: true, count: 0 };
-        const records = nodes.map(n => this.toRecord(n));
+        const prior = await this.priorRows(nodes.map(n => n.id));
+        const records = nodes.map(n => { const st = nextEmbeddingState(prior.get(n.id), n, false); return this.toRecord(n, this.jsonFor(n, st, prior.get(n.id)?.json_data), st); });
         if (!this.table) {
             const names = await this.db.tableNames();
             this.table = names.includes('memory_records_v2')
@@ -310,9 +360,12 @@ export class LanceDbService {
     private async writeAndVerify(node: MemoryNode, vector?: number[]): Promise<{ ok: true; id: string; checksum: string; version: number }> {
         await this.ensureInitialized();
         if (!this.db) throw new Error('LanceDB is unavailable');
-        const json = JSON.stringify(node);
+        const carriesVector = !!(vector && node.embeddingIdentity && validEmbedding(vector, node.embeddingIdentity));
+        const prior = (await this.priorRows([node.id])).get(node.id);
+        const state = nextEmbeddingState(prior, node, carriesVector);
+        const json = this.jsonFor(node, state, prior?.json_data);
         const checksum = createHash('sha256').update(json).digest('hex');
-        const record = this.toRecord(node, json);
+        const record = this.toRecord(node, json, state);
         if (!this.table) {
             const names = await this.db.tableNames();
             this.table = names.includes('memory_records_v2')
@@ -328,7 +381,7 @@ export class LanceDbService {
         this.ftsReady.delete('v2');
         // Unknown legacy vectors are never guessed into a model collection.
         if (vector && node.embeddingIdentity && validEmbedding(vector, node.embeddingIdentity)) {
-            try { await this.projectEmbedding(node, vector, node.embeddingIdentity); }
+            try { await this.projectEmbeddingInner(node, vector, node.embeddingIdentity, true); }
             catch (error) { console.warn('[LANCEDB] Vector projection pending; canonical memory preserved', error); }
         }
         const stored = await this.getNodeById(node.id);
@@ -348,7 +401,7 @@ export class LanceDbService {
                 return current.query().where(`id = '${safeId}'`).limit(2).toArray();
             });
             if (rows.length > 1) throw new Error(`Duplicate memory ID in LanceDB: ${id}`);
-            if (rows.length) return JSON.parse(rows[0].json_data) as MemoryNode;
+            if (rows.length) return rowToNode(rows[0]);
         }
         return null;
     }
@@ -376,7 +429,7 @@ export class LanceDbService {
             for (const row of rows) {
                 if (seen.has(row.id)) throw new Error(`Duplicate memory ID in LanceDB: ${row.id}`);
                 seen.add(row.id);
-                if (!found.has(row.id)) found.set(row.id, JSON.parse(row.json_data) as MemoryNode);
+                if (!found.has(row.id)) found.set(row.id, rowToNode(row));
             }
         }
         return found;
@@ -440,12 +493,42 @@ export class LanceDbService {
     private vectorTableName(identity: EmbeddingIdentity): string {
         return 'memory_vectors_' + createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 24);
     }
-    public async projectEmbedding(node: MemoryNode, vector: number[], identity: EmbeddingIdentity): Promise<void> {
+    /** Public projection (backfill). EVERY write of a projection (projection table, ANN queue, READY flip) runs INSIDE the canonical write queue, after a
+     * check that the canonical row is still exactly the content and owner that was embedded. A projection embedded from text/owner that has since changed is
+     * NOT written at all (it can no longer overwrite a newer projection, nor leave the ANN with the old vector); the row keeps whatever state the newer
+     * canonical write gave it (PENDING unless that write projected itself) and the backfill re-embeds the current text. The provider call itself is outside
+     * the queue (it is made by the caller before this method); only local writes are serialized. Scope: one process (another process is not serialized). */
+    public async projectEmbedding(node: MemoryNode, vector: number[], identity: EmbeddingIdentity): Promise<ProjectionOutcome> {
+        return this.projectEmbeddingInner(node, vector, identity, false);
+    }
+    private async projectEmbeddingInner(node: MemoryNode, vector: number[], identity: EmbeddingIdentity, insideWriteQueue: boolean): Promise<ProjectionOutcome> {
         if (!validEmbedding(vector, identity)) throw new Error('Invalid or incompatible embedding');
         await this.ensureInitialized();
         if (!this.db) throw new Error('LanceDB is unavailable');
+        if (insideWriteQueue) return this.projectLocked(node, vector, identity);
+        const op = this.writeQueue.then(() => this.projectLocked(node, vector, identity));
+        this.writeQueue = op.then(() => undefined, () => undefined);
+        return op;
+    }
+    private async currentCanonicalIdentity(node: MemoryNode): Promise<{ content?: string | null; ownerId?: string | null } | null> {
+        if (!this.table) return null;
+        const safeId = node.id.replace(/'/g, "''");
+        const rows = (await this.withCurrentTable('memory_records_v2', () => this.table!.query().where(`id = '${safeId}'`).select(['id', 'content', 'ownerId']).limit(2).toArray())) as any[];
+        return rows.length === 1 ? (rows[0] as any) : null;
+    }
+    /** Must run inside the write queue. */
+    private async projectLocked(node: MemoryNode, vector: number[], identity: EmbeddingIdentity): Promise<ProjectionOutcome> {
+        if (!this.db) throw new Error('LanceDB is unavailable');
+        // A failed read THROWS (nothing was written, state unchanged, the backfill retries); it never writes blind.
+        const before = await this.currentCanonicalIdentity(node);
+        if (!canFlipReady(before, { content: node.content, ownerId: node.ownerId })) {
+            console.warn(`[LANCEDB] ${node.id}: row changed (or is gone) while its embedding was in flight; projection NOT written (the backfill re-embeds the current text)`);
+            return 'skipped';
+        }
         const name = this.vectorTableName(identity);
-        const record = { id: node.id, vector, ownerId: node.ownerId || 'system', json_data: JSON.stringify(node) };
+        // The PROJECTION row is new data, so it is written without the pending marker. The canonical json_data is never rewritten here.
+        const { embeddingPending: _stale, ...cleanNode } = node as MemoryNode & { embeddingPending?: unknown };
+        const record = { id: node.id, vector, ownerId: node.ownerId || 'system', json_data: JSON.stringify(cleanNode) };
         const names = await this.db.tableNames();
         const table = names.includes(name) ? await this.db.openTable(name) : await this.db.createTable(name, [record]);
         // Intent-first: the durable ANN pending row is written BEFORE the
@@ -462,13 +545,99 @@ export class LanceDbService {
             }
         }
         await table.mergeInsert('id').whenMatchedUpdateAll().whenNotMatchedInsertAll().execute([record]);
-        if (this.table) await this.withCurrentTable('memory_records_v2', () => this.table!.update({ where: `id = '${node.id.replace(/'/g, "''")}'`, values: { embedding_state: 'READY' } }));
+        return (await this.flipReadyIfCurrent(node)) ? 'written' : 'skipped';
+    }
+    /** Inside the write queue. Re-reads the row (defense in depth) and flips only if it is still the embedded content and owner. */
+    private async flipReadyIfCurrent(node: MemoryNode): Promise<boolean> {
+        if (!this.table) return false;
+        const safeId = node.id.replace(/'/g, "''");
+        const current = await this.currentCanonicalIdentity(node);
+        if (!canFlipReady(current, { content: node.content, ownerId: node.ownerId })) {
+            console.warn(`[LANCEDB] ${node.id}: row changed right after its projection was written; staying EMBEDDING_PENDING`);
+            return false;
+        }
+        await this.withCurrentTable('memory_records_v2', () => this.table!.update({ where: `id = '${safeId}'`, values: { embedding_state: 'READY' } }));
+        return true;
     }
     public async pendingEmbeddings(limit = 100): Promise<MemoryNode[]> {
         await this.ensureInitialized();
         if (!this.table) return [];
         const rows = await this.withCurrentTable('memory_records_v2', () => this.table!.query().where("embedding_state = 'EMBEDDING_PENDING'").limit(limit).toArray());
-        return rows.map(r => JSON.parse(r.json_data));
+        return rows.map(r => rowToNode(r));
+    }
+    /** Pending rows, optionally limited by an owner scope filter (scopeSql). Counts only; no row content. */
+    public async countPendingEmbeddings(filter?: string): Promise<number> {
+        await this.ensureInitialized();
+        if (!this.table) return 0;
+        const where = filter && filter !== 'true' ? `(${filter}) AND embedding_state = 'EMBEDDING_PENDING'` : "embedding_state = 'EMBEDDING_PENDING'";
+        return this.withCurrentTable('memory_records_v2', () => this.table!.countRows(where));
+    }
+    private coverageCache = new Map<string, { at: number; value: Omit<CoverageSnapshot, 'ageMs'> }>();
+    private coverageInFlight = new Map<string, Promise<void>>();
+    private coverageNextAttempt = new Map<string, number>();
+    /** Minimum time between recomputations of one key (also the backoff after a failed computation). Bounds the scan load: at most
+     * one background computation per key per interval, however many searches or writes happen. */
+    static readonly COVERAGE_REFRESH_MIN_MS = 15_000;
+    /** A snapshot older than this is no longer enough for a clean 'semantic' (the status reports COVERAGE_STALE). */
+    static readonly COVERAGE_FRESH_MAX_MS = 60_000;
+
+    /** HOT PATH, synchronous, no I/O: returns the last snapshot WITH its age, or null (= unknown) if none exists yet. Starts at most
+     * one background refresh per key per COVERAGE_REFRESH_MIN_MS. Writes do not discard the snapshot (that made the healthy state flap);
+     * they only age it. Writes by this or other processes are therefore visible with up to REFRESH_MIN + computation time of lag. */
+    public coverageSnapshot(identity: EmbeddingIdentity | null, scope: { ownerId?: string }): CoverageSnapshot | null {
+        const key = `${identity ? this.vectorTableName(identity) : 'none'}|${scope.ownerId ?? ''}`;
+        const now = Date.now();
+        const hit = this.coverageCache.get(key);
+        if ((!hit || now - hit.at >= LanceDbService.COVERAGE_REFRESH_MIN_MS) && !this.coverageInFlight.has(key) && now >= (this.coverageNextAttempt.get(key) ?? 0)) {
+            const task = this.computeCoverage(identity, scope)
+                .then(value => { this.coverageCache.set(key, { at: Date.now(), value }); })
+                .catch(e => { this.coverageNextAttempt.set(key, Date.now() + LanceDbService.COVERAGE_REFRESH_MIN_MS); console.error('[LANCEDB] coverage computation failed (status stays unknown or ages):', e); })
+                .finally(() => { this.coverageInFlight.delete(key); });
+            this.coverageInFlight.set(key, task);
+        }
+        return hit ? { ...hit.value, ageMs: now - hit.at } : null;
+    }
+    public async whenCoverageIdle(): Promise<void> { while (this.coverageInFlight.size) await Promise.allSettled([...this.coverageInFlight.values()]); }
+
+    /** Counts/ids only, never content returned. identity null (no query vector): ONLY a scoped pending count, no scans, no legacy table.
+     * With an identity: exact id-level coverage. unprojected = scoped canonical ids NOT in that identity's projection table (orphan
+     * projection ids cannot hide a missing row). Id correspondence only: it does NOT prove a stored vector matches the row's CURRENT content.
+     * legacyUnprojectable = the legacy 'memory' table holds rows absent from memory_records_v2 AND inside the caller's owner scope (owner read from the
+     * row's own json, only for those legacy-only rows). Such rows are returned by text paths but never projected. No existence signal about other scopes. */
+    private async computeCoverage(identity: EmbeddingIdentity | null, scope: { ownerId?: string }): Promise<Omit<CoverageSnapshot, 'ageMs'>> {
+        await this.ensureInitialized();
+        if (!this.db) throw new Error('LanceDB is unavailable');
+        const filter = scopeSql(scope);
+        const scoped = filter !== 'true' ? filter : null;
+        if (!identity) return { pending: await this.countPendingEmbeddings(scoped ?? undefined), unprojected: null, legacyUnprojectable: null };
+        const idsOf = async (table: any, where: string | null, extra: string[] = []) => {
+            const total = await table.countRows();
+            let q = table.query();
+            if (where) q = q.where(where);
+            return (await q.select(['id', ...extra]).limit(Math.max(total, 1)).toArray()) as Array<{ id: string; embedding_state?: string }>;
+        };
+        const canon = this.table ? await this.withCurrentTable('memory_records_v2', () => idsOf(this.table, scoped, ['embedding_state'])) : [];
+        const pending = canon.filter(r => r.embedding_state === 'EMBEDDING_PENDING').length;
+        const name = this.vectorTableName(identity);
+        const projIds = new Set<string>();
+        if ((await this.db.tableNames()).includes(name)) for (const r of await idsOf(await this.db.openTable(name), scoped)) projIds.add(r.id);
+        let unprojected = 0;
+        for (const r of canon) if (!projIds.has(r.id)) unprojected++;
+        let legacyUnprojectable = false;
+        if (this.legacyTable) {
+            const allCanon = this.table ? new Set((await this.withCurrentTable('memory_records_v2', () => idsOf(this.table, null))).map(r => r.id)) : new Set<string>();
+            const legacyOnly = (await this.withCurrentTable('memory', () => idsOf(this.legacyTable, null))).map(r => r.id).filter(id => !allCanon.has(id));
+            for (let i = 0; i < legacyOnly.length && !legacyUnprojectable; i += 200) {
+                const list = legacyOnly.slice(i, i + 200).map(id => `'${id.replace(/'/g, "''")}'`).join(',');
+                const rows = await this.withCurrentTable('memory', async () => this.legacyTable!.query().where(`id IN (${list})`).select(['id', 'json_data']).limit(200).toArray());
+                for (const row of rows) {
+                    let owner: string | undefined;
+                    try { owner = (JSON.parse(row.json_data) as MemoryNode).ownerId; } catch { owner = undefined; }   // unreadable owner = treated as in scope (never hide)
+                    if (!scope.ownerId || !owner || owner === 'system' || owner === scope.ownerId) { legacyUnprojectable = true; break; }
+                }
+            }
+        }
+        return { pending, unprojected, legacyUnprojectable };
     }
     /** Engine selection happens once and is logged loudly: which engine, why, and what this machine offers. */
     private ensureAnnEngine(): boolean {
@@ -542,7 +711,7 @@ export class LanceDbService {
                     const hits = ann.search(queryVector, limit, ownerScope);
                     // Batched hydration (#193): one IN query, never N full scans.
                     const byId = await this.getNodesByIds(hits.map(h => h.id));
-                    return hits.map(h => byId.get(h.id)).filter((n): n is MemoryNode => n !== null);
+                    return this.withoutStaleProjection(table, hits.map(h => byId.get(h.id)).filter((n): n is MemoryNode => !!n), ownerScope);
                 }
             } catch (e) {
                 console.error(`[VECTOR] ANN search failed for ${name} (${(e as Error).message}); falling back to exact partitioned scan`);
@@ -575,7 +744,31 @@ export class LanceDbService {
         }
         // Batched hydration (#193): one IN query, never N full scans.
         const byId = await this.getNodesByIds(top.map(r => r.id));
-        return top.map(r => byId.get(r.id)).filter((n): n is MemoryNode => n !== null);
+        return this.withoutStaleProjection(table, top.map(r => byId.get(r.id)).filter((n): n is MemoryNode => !!n), ownerScope);
+    }
+
+    /** A vector hit ranks by the projection's vector but returns the CURRENT canonical node. If the projection was made from different content, the hit is
+     * excluded from the SEMANTIC list (nothing is deleted; the row stays reachable by text and is reprojected when a real provider is available).
+     * Content AND owner are compared. Only PROVEN mismatches are dropped: unreadable projections are kept (no silent loss on legacy rows). One batched read per search. */
+    private async withoutStaleProjection(table: any, nodes: MemoryNode[], ownerScope?: string | null): Promise<MemoryNode[]> {
+        // Isolation first, no I/O: the hit is the CURRENT canonical row; if its owner is outside the requested scope it is never returned (an owner change after
+        // the projection was made must not leak the row into the old owner's results). Only a recognised owner-scope filter can be checked here.
+        const inScope = nodes.filter(n => scopeAllows(ownerScope, n.ownerId));
+        if (inScope.length !== nodes.length) console.warn(`[VECTOR] ${nodes.length - inScope.length} vector hit(s) outside the requested owner scope dropped (rows kept)`);
+        nodes = inScope;
+        if (!nodes.length) return nodes;
+        const proj = new Map<string, { json_data?: unknown; ownerId?: unknown }>();
+        try {
+            for (let i = 0; i < nodes.length; i += LanceDbService.PRIOR_ROWS_BATCH) {
+                const chunk = nodes.slice(i, i + LanceDbService.PRIOR_ROWS_BATCH);
+                const quoted = chunk.map(n => `'${n.id.replace(/'/g, "''")}'`).join(', ');
+                const rows: any[] = await table.query().where(`id IN (${quoted})`).select(['id', 'json_data', 'ownerId']).limit(chunk.length * 2).toArray();
+                for (const r of rows) proj.set(r.id as string, { json_data: r.json_data, ownerId: r.ownerId });
+            }
+        } catch (e) { console.warn(`[VECTOR] projection freshness check failed (${(e as Error).message}); hits returned without the content freshness check (owner scope was already enforced)`); return nodes; }
+        const kept = nodes.filter(n => !proj.has(n.id) || projectionMatchesRow(proj.get(n.id)!, { content: n.content, ownerId: n.ownerId }) !== 'mismatch');
+        if (kept.length !== nodes.length) console.warn(`[VECTOR] ${nodes.length - kept.length} vector hit(s) excluded: projection content or owner differs from the current row (rows kept; reachable by text)`);
+        return kept;
     }
 
     /**
@@ -622,7 +815,7 @@ export class LanceDbService {
                 return current.query().where(scopeSql(scope)).fullTextSearch(textQuery).limit(limit * 3).toArray();
             });
             for (const row of rows) {
-                const node = JSON.parse(row.json_data) as MemoryNode;
+                const node = rowToNode(row);
                 if (inScope(node, scope)) nodes.set(node.id, node);
             }
         }
@@ -662,7 +855,7 @@ export class LanceDbService {
             for(let offset=0;offset<total;offset+=page){
                 const rows=await table.query().limit(page).offset(offset).toArray();
                 for(const row of rows){
-                    const node=JSON.parse(row.json_data) as MemoryNode;
+                    const node=rowToNode(row);
                     // Include all IDs before selecting tag so a v2 update can
                     // remove a tag present in the legacy row.
                     if(!excluded.has(node.id)&&tags.every(t=>node.tags.includes(t)))candidates.set(node.id,node);
@@ -695,7 +888,7 @@ export class LanceDbService {
                     if (!current) return [];
                     return current.query().limit(await current.countRows()).toArray();
                 });
-                for (const row of rows) { const node = JSON.parse(row.json_data); unique.set(node.id, node); }
+                for (const row of rows) { const node = rowToNode(row); unique.set(node.id, node); }
             }
             return [...unique.values()];
         } catch (e) {
