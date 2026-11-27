@@ -108,7 +108,7 @@ export async function initializeBackendServices(server: Server, app: Express, PR
         if (startedResourcesBound()) {
             await unifiedDaemon.start();
             registerStarted('unified-daemon', {stopAdmission: () => unifiedDaemon.stopAdmission(), flush: () => unifiedDaemon.flushStoppedState()});
-        } else unifiedDaemon.start();
+        } else await unifiedDaemon.start();
     } catch (error) {
         console.error('[DAEMON] Failed to start unified daemon:', error);
     }
