@@ -13,6 +13,7 @@ import { chatToolIntegration } from '../../services/chatToolIntegration';
 import { planGenerator } from '../../services/planGenerator';
 import { planExecutor } from '../../services/planExecutor';
 import { IntrospectionLayer, WorkflowStage, AgentCapability, CommunicationLevel } from '../../types';
+const memoryNoticeAt = new Map<string, number>(); // last notice per (mode, reason): keeps the chat quiet
 
 /**
  * CHAT CONTROLLER V3.0 - Full LLM Integration with Intelligent Routing
@@ -348,7 +349,17 @@ ${gateAck}` : userMessage;
             const profileContext = [userProfile.getProfileContext(userId), this.verifiedFactsBlock(userId)].filter(Boolean).join('\n');
 
             // Get raw memories (will be filtered by purifier & firewall)
-            const rawMemories = await continuum.retrieve(userMessage, undefined, allowedOwner);
+            const { nodes: rawMemories, status: memoryStatus } = await continuum.retrieveWithStatus(userMessage, undefined, allowedOwner);
+            // Quiet while coverage is merely unknown/aging; otherwise the process log line is throttled to one per (mode, reason) every 5 minutes; the chat event is per call.
+            if (memoryStatus.mode !== 'semantic' && memoryStatus.reason !== 'COVERAGE_UNKNOWN' && memoryStatus.reason !== 'COVERAGE_STALE') {
+                const noticeKey = `${memoryStatus.mode}:${memoryStatus.reason}`;
+                if (Date.now() - (memoryNoticeAt.get(noticeKey) ?? 0) > 300_000) {   // only the process LOG is throttled
+                    memoryNoticeAt.set(noticeKey, Date.now());
+                    console.warn(`[CHAT] Memory searched by ${memoryStatus.mode} (${memoryStatus.reason ?? 'semantic unavailable'}; pending rows: ${memoryStatus.pendingRows ?? 'unknown'}; unprojected: ${memoryStatus.unprojectedUnderCurrentIdentity ?? 'unknown'})`);
+                }
+                // The user's own conversation is told on EVERY call that was not fully semantic (per-call honesty).
+                res.write(`data: ${JSON.stringify({ type: 'status', message: `Memory search is ${memoryStatus.mode === 'lexical-only' ? 'text-only' : 'only partly semantic'} right now (${memoryStatus.reason ?? 'semantic unavailable'}).` })}\n\n`);
+            }
 
             // Get code context if relevant
             const codeContext = await this.getCodebaseContext(userMessage);

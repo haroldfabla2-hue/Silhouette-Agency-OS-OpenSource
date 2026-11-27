@@ -25,33 +25,49 @@ describe('embedding identity: single builder, stable hashing', () => {
     });
 });
 
+// v25: source-text checks assert a BOOLEAN (same strictness as toContain) so a failing check prints the needle, not the whole source file into the test log.
+const has = (src: string, needle: string): boolean => src.includes(needle);
 const continuum = fs.readFileSync('services/continuumMemory.ts', 'utf8');
 const gemini = fs.readFileSync('services/geminiService.ts', 'utf8');
 
 describe('deep memory write and read share one identity resolver', () => {
     it('write path tags the TRUE identity and never labels from env', () => {
-        expect(continuum).toContain('nodeToStore.embeddingIdentity = embedded.identity');
-        expect(continuum).not.toContain('MEMORY_WRITE_MODEL');
-        expect(continuum).not.toContain('minimaxService');
+        expect(has(continuum, 'nodeToStore.embeddingIdentity = embedded.identity'), `missing in continuum: ${'nodeToStore.embeddingIdentity = embedded.identity'}`).toBe(true);
+        expect(has(continuum, 'MEMORY_WRITE_MODEL'), `unexpected in continuum: ${'MEMORY_WRITE_MODEL'}`).toBe(false);
+        expect(has(continuum, 'minimaxService'), `unexpected in continuum: ${'minimaxService'}`).toBe(false);
     });
     it('query path searches the per-identity LanceDB projection', () => {
-        expect(continuum).toContain('lancedbService.search(embedded.vector, 50, scopeSql(scope), embedded.identity)');
-        expect(continuum).not.toContain('MEMORY_QDRANT_MODEL');
-        expect(continuum).not.toContain('MEMORY_QUERY_MODEL');
+        expect(has(continuum, 'lancedbService.search(embedded.vector, 50, scopeSql(scope), embedded.identity)'), `missing in continuum: ${'lancedbService.search(embedded.vector, 50, scopeSql(scope), embedded.identity)'}`).toBe(true);
+        expect(has(continuum, 'MEMORY_QDRANT_MODEL'), `unexpected in continuum: ${'MEMORY_QDRANT_MODEL'}`).toBe(false);
+        expect(has(continuum, 'MEMORY_QUERY_MODEL'), `unexpected in continuum: ${'MEMORY_QUERY_MODEL'}`).toBe(false);
     });
     it('qdrant is only touched when connected and the dimension matches', () => {
-        expect(continuum).toContain('vectorMemory.isReady()');
-        expect(continuum).toContain('embedded.identity.dimension === 768');
+        expect(has(continuum, 'vectorMemory.isReady()'), `missing in continuum: ${'vectorMemory.isReady()'}`).toBe(true);
+        expect(has(continuum, 'embedded.identity.dimension === 768'), `missing in continuum: ${'embedded.identity.dimension === 768'}`).toBe(true);
     });
-    it('geminiService has a single embedding path that reports its true source', () => {
-        expect(gemini).toContain('generateEmbeddingWithIdentity');
-        expect(gemini).toContain('identity: LOCAL_EMBEDDING_IDENTITY');
-        expect(gemini).toContain('identity: geminiIdentity(DEFAULT_GEMINI_EMBEDDING_MODEL)');
-        expect(gemini).toContain('identity: geminiIdentity(FALLBACK_GEMINI_EMBEDDING_MODEL)');
+    it('geminiService has a single STRICT embedding path: real provider identities only, no local engine, no substituted identity', () => {
+        // The local embedding engine was removed from this path (no local models are used). This replaces the old assertion that the path labelled its
+        // vector with the local identity; it asserts the CURRENT contract and is stricter, not looser.
+        const start = gemini.indexOf('export const generateEmbeddingWithIdentity');
+        const end = gemini.indexOf('registerEmbeddingResolver(', start);
+        expect(start).toBeGreaterThan(-1);
+        expect(end).toBeGreaterThan(start);
+        const body = gemini.slice(start, end);
+        expect(has(gemini, 'generateEmbeddingWithIdentity')).toBe(true);
+        expect(has(body, 'identity: geminiIdentity(DEFAULT_GEMINI_EMBEDDING_MODEL)'), 'primary identity missing').toBe(true);
+        expect(has(body, 'identity: geminiIdentity(FALLBACK_GEMINI_EMBEDDING_MODEL)'), 'fallback identity missing').toBe(true);
+        // no local identity, engine, import or route anywhere in the service
+        for (const forbidden of ['LOCAL_EMBEDDING_IDENTITY', 'localEmbeddingService', 'xenova', 'MiniLM', 'Falling back to Local Embedding', 'Using Local Embedding Fallback', 'Permanently switching to Local Embedding']) {
+            expect(has(gemini, forbidden), `geminiService must not contain: ${forbidden}`).toBe(false);
+        }
+        // every way out of the function without a provider vector is an explicit null, never a substituted vector (every failure branch states it)
+        expect((body.match(/no local embedding engine: a missing vector is null/g) ?? []).length).toBeGreaterThanOrEqual(6);
+        // strict callers (memory persistence and identity-less callers) ask for allowFallbackIdentity:false
+        expect(has(gemini, 'generateEmbeddingWithIdentity(text, { allowFallbackIdentity: false })')).toBe(true);
     });
     it('backfill reuses the live resolver and keeps failures pending', () => {
-        expect(continuum).toContain('backfillMemoryEmbeddings');
-        expect(continuum).toContain('pendingEmbeddings');
-        expect(continuum).toContain('projectEmbedding(node, embedded.vector, embedded.identity)');
+        expect(has(continuum, 'backfillMemoryEmbeddings'), `missing in continuum: ${'backfillMemoryEmbeddings'}`).toBe(true);
+        expect(has(continuum, 'pendingEmbeddings'), `missing in continuum: ${'pendingEmbeddings'}`).toBe(true);
+        expect(has(continuum, 'projectEmbedding(node, embedded.vector, embedded.identity)'), `missing in continuum: ${'projectEmbedding(node, embedded.vector, embedded.identity)'}`).toBe(true);
     });
 });

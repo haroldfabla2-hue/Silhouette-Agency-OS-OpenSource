@@ -415,14 +415,14 @@ class SilhouetteGateway {
             // ── Memory ────────────────────────────────────────────────
             case 'memory.search': {
                 const { continuum } = await import('../../services/continuumMemory');
-                const results = await continuum.retrieve(
+                const { nodes: results, status: retrieval } = await continuum.retrieveWithStatus(
                     params.query as string,
                     params.type as any, // Optional type filter
                     undefined
                 );
                 // Manual limit
                 const limit = params.limit as number || 5;
-                return { results: results.slice(0, limit) };
+                return { results: results.slice(0, limit), retrieval };
             }
 
             case 'memory.write': {
