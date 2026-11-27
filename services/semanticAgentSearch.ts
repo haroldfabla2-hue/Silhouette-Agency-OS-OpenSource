@@ -1,3 +1,4 @@
+import { agentIndexRetryDelayMs } from './agentIndexRetryPolicy';
 import { Agent, AgentTier, AgentStatus } from '../types';
 import { geminiService } from './geminiService';
 import { orchestrator } from './orchestrator';
@@ -28,6 +29,8 @@ export class SemanticAgentSearch {
     private static instance: SemanticAgentSearch;
     private agentEmbeddings: Map<string, number[]> = new Map();
     private isIndexed: boolean = false;
+    private failedIndexPasses = 0;
+    private nextIndexAttemptAt = 0; // epoch ms; 0 = no wait
 
     private constructor() { }
 
@@ -41,11 +44,24 @@ export class SemanticAgentSearch {
     /**
      * Index all agents with embeddings for semantic search
      */
-    async indexAgents(agents: Agent[]): Promise<void> {
+    /** Single flight: concurrent callers share ONE pass, so provider calls and the backoff counter are consistent (no duplicate calls, no double-counted failure). */
+    private indexInFlight: Promise<void> | null = null;
+    indexAgents(agents: Agent[]): Promise<void> {
+        if (this.indexInFlight) return this.indexInFlight;
+        const pass = this.indexAgentsPass(agents).finally(() => { if (this.indexInFlight === pass) this.indexInFlight = null; });
+        this.indexInFlight = pass;
+        return pass;
+    }
+
+    private async indexAgentsPass(agents: Agent[]): Promise<void> {
         console.log(`[SEMANTIC_SEARCH] 🔍 Indexing ${agents.length} agents...`);
         let indexed = 0;
+        let missing = 0;
+        let providerUnavailable = false;
 
         for (const agent of agents) {
+            if (this.agentEmbeddings.has(agent.id)) { continue; } // already has its vector: never re-embed (no repeated provider calls)
+            if (providerUnavailable) { missing++; continue; }      // first null = no vector available now: stop instead of N failing calls
             try {
                 // Create rich description for embedding
                 const description = this.createAgentDescription(agent);
@@ -54,14 +70,22 @@ export class SemanticAgentSearch {
                 if (embedding) {
                     this.agentEmbeddings.set(agent.id, embedding);
                     indexed++;
+                } else {
+                    providerUnavailable = true;
+                    missing++;
                 }
             } catch (error) {
                 console.error(`[SEMANTIC_SEARCH] Failed to index agent ${agent.id}:`, error);
+                missing++;
             }
         }
 
-        this.isIndexed = true;
-        console.log(`[SEMANTIC_SEARCH] ✅ Indexed ${indexed}/${agents.length} agents`);
+        // Indexed means EVERY given agent has a vector (or there were none). A pass that produced no vector must not freeze the index until restart:
+        // the next search retries only the agents still missing.
+        this.isIndexed = missing === 0;
+        if (missing === 0) { this.failedIndexPasses = 0; this.nextIndexAttemptAt = 0; }
+        else { this.failedIndexPasses = indexed > 0 ? 1 : this.failedIndexPasses + 1; /* progress restarts the backoff at its base */ this.nextIndexAttemptAt = Date.now() + agentIndexRetryDelayMs(this.failedIndexPasses); }
+        console.log(`[SEMANTIC_SEARCH] ${missing === 0 ? '✅' : '⚠️'} Indexed ${indexed} new, ${missing} still without vector, of ${agents.length} agents${missing === 0 ? '' : ' (next attempt not before ' + new Date(this.nextIndexAttemptAt).toISOString() + ')'}`);
     }
 
     /**
@@ -92,17 +116,17 @@ export class SemanticAgentSearch {
             excludeOverloaded = true
         } = options;
 
-        // Ensure agents are indexed
-        if (!this.isIndexed) {
-            const allAgents = orchestrator.getAgents();
-            await this.indexAgents(allAgents);
-        }
-
-        // 1. Generate task embedding
+        // 1. Generate task embedding FIRST: with no vector available there is nothing to rank, and indexing N agents would only burn N failing calls.
         const taskEmbedding = await geminiService.generateEmbedding(taskDescription);
         if (!taskEmbedding) {
             console.error('[SEMANTIC_SEARCH] Failed to generate task embedding');
             return [];
+        }
+
+        // Ensure agents are indexed (only the ones still missing a vector are embedded)
+        if (!this.isIndexed && Date.now() >= this.nextIndexAttemptAt) {
+            const allAgents = orchestrator.getAgents();
+            await this.indexAgents(allAgents);
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -286,10 +310,12 @@ export class SemanticAgentSearch {
     /**
      * Get index statistics
      */
-    getStats(): { totalAgents: number; isIndexed: boolean } {
+    getStats(): { totalAgents: number; isIndexed: boolean; failedIndexPasses: number; nextIndexAttemptAt: number } {
         return {
             totalAgents: this.agentEmbeddings.size,
-            isIndexed: this.isIndexed
+            isIndexed: this.isIndexed,
+            failedIndexPasses: this.failedIndexPasses,
+            nextIndexAttemptAt: this.nextIndexAttemptAt
         };
     }
 }

@@ -1,0 +1,212 @@
+# CANDIDATE FOR REVIEW. NOT PUBLISHED. NOT EXECUTED. No result is claimed by this file.
+# Trigger: push to a dedicated branch only (no workflow_dispatch, so nothing is needed on main, no merge).
+# MEMORY CANDIDATE v31 (v29 + N10 divergent-row guard with honest receipt and bounded id-exclusion scan, delete only OBSERVES leftover projections (no projection deletion), S8 max-extra by argv; orphan sweep NOT wired). Stage timeouts sum 3270 s plus 10 x 10 s kill-after = 3370 s < docker 3600 s (+20 kill) < job 75 min. S7 nested worst case: control 65 + build 160 + process 210 = 435 s < 460 s. v12 harness. Delta vs run5/v3h: base 85985cdb (tree 400b13d1, same tree as cd0066be), manifest of memory files + memory-validate.sh, /base mount for the tsc delta, memory-validate.sh as entry.
+# Free by design: ONE job on the standard ubuntu-24.04 runner in a PUBLIC repo; NO artifacts (the stage files are exported verifiably inside the log, see the evidence step), cache, packages,
+# services, matrix, retries, larger runners. Docs: docs.github.com/en/billing/concepts/product-billing/github-actions
+name: memory-validation
+on:
+  push:
+    branches: ['validation/memory-**']
+permissions: {}
+concurrency: { group: memory-validation, cancel-in-progress: false }
+env:
+  BASE_COMMIT: 85985cdb91dc0a02b5be25808e02a546d2418f0a
+  BASE_TREE: 400b13d1ca7406c98e42c8d8c4975a4456bc1fb2
+  NODE_IMAGE: node:22.18.0-bookworm-slim@sha256:752ea8a2f758c34002a0461bd9f1cee4f9a3c36d48494586f60ffce1fc708e0e
+  REDIS_IMAGE: redis:7.2.13-bookworm@sha256:37aa82f9fdff30517603b2e2c5376b34b106d353c2b508262260d3bb0d2c21ba
+jobs:
+  validate:
+    # Execution guard: right repo, right actor, public repository at run time, dedicated branch.
+    if: >-
+      github.repository == 'haroldfabla2-hue/Silhouette-Agency-OS-OpenSource' &&
+      github.actor == 'haroldfabla2-hue' &&
+      github.event.repository.private == false &&
+      startsWith(github.ref, 'refs/heads/validation/memory-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+        with: { fetch-depth: 0, persist-credentials: false }
+
+      - name: Exact tree guard (git + sha256sum only, no product code)
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse "$BASE_COMMIT^{tree}")" = "$BASE_TREE" ]
+          git merge-base --is-ancestor "$BASE_COMMIT" HEAD
+          cat > "$RUNNER_TEMP/manifest.sha256" <<'MANIFEST'
+          e660dbc91e00ec046bc3781913a90b5eef34e49ad3cbca2923b75f4714baa06c  scripts/validation/memory-validate.sh
+          7f86955eb2f054093d8beac1a7f8e87dd5cf2027628c37f94499c152743929e5  server/controllers/chatController.ts
+          29b1d53b96141b78166cb5e29613937d7d483bd769b2c300d69c33a6a362a626  server/gateway/wsGateway.ts
+          054cb166d3d378c5f6c6f53ebba1dc229246a7292b3dd3c2952c0bc6f3f7243a  server/routes/v1/memory.routes.ts
+          fb440c7723e80cf98c0c09b9d356ad47071143ee87406008f82629ea109ed1d8  services/agentIndexRetryPolicy.ts
+          564160fdf6b799a9cdf6f20c914842cb5ec0a0efcaae2b53261f635ce82b1904  services/continuumMemory.ts
+          3dc3c0be4ea1cc82cbe76e739a6eeac3987a7d40ff676de4cfbce75e4affb820  services/embeddingResolverPort.ts
+          e810aea05d8ce98426f9de13b745810d5d9becec4abae1eb998da95cc0a282a7  services/embeddingStatePolicy.ts
+          dab9724d679669d367861507029336ddd8dac14304f65b17171bceabfed04b37  services/geminiService.ts
+          ecf8eb2231404f3b75b1d89819acf0d6125a6cfa456bc74070b0eb442bdc8b98  services/graphService.ts
+          77fa6bbdf321ceb3697f51df117b81e8cd7a409a78e1993f74bdf18d827870de  services/lancedbService.ts
+          5615e17e26736c696d7e36e5a51d6313fc581bae641783ecd231b438b77cfb87  services/semanticAgentSearch.ts
+          3882dcd0122b5bd8dbbd6f1a392c6829211096964143ae1c0d182c687a08de2b  tests/automated/deep-memory-identity.test.ts
+          3c406eeca9e896684f1132278655b1c7087127418b36a7bd32129643eb079720  tests/automated/embedding-state-policy.test.ts
+          c187130528d14be734c768c3f5c65a0940370308a6df42390790d01358d5c0b8  tests/automated/fase1-embeddings-honest.test.ts
+          9888d04b65a38373c1ad89d6815a17b0d524650382ef88141bb8d926582040b1  tests/automated/lancedb-coverage-ids.test.ts
+          4c03596f59815f0cf5ac5100b07f51ca877e700e293952a2d0434af525dab16b  tests/automated/lancedb-divergent-pending.test.ts
+          665e9d1a0a044a3acdd12d973414ee406625d6695fa645006bf5dbd0016ea396  tests/automated/memory-divergent-providers-off.test.ts
+          e20f6d47871b7f56a4ab28662974ee19d672adfd30c668e4548991281b899bb9  tests/automated/memory-embedding-unavailable-cloud-only-nokey.test.ts
+          0bd02160fff1cae0cf70b7fdeeb3a2b629c8e83a20ff23fa64c1eacfb5477e65  tests/automated/memory-embedding-unavailable-providers-off.test.ts
+          2e7915ff21bbf1bc554e17fa5bc081df33b0877f3b7f4de32c04de56eadb376b  tests/real-process/memory-boot-order/entry.ts
+          21b83f3e6a1f372d9efad0320e14c92079e413c8c41aceed06d26bb6f425b7cf  tests/real-process/memory-boot-order/run.sh
+          5dc4c2215a351a4289bf8eb9cbac757cdf1ac64a64c8b75626437bcdf02683f6  tests/real-process/memory-crash/entry.ts
+          6b5e0afe87a93d64f3c4b5fedbd692b14c2c3287d0d3fd80c0164c6d73f758e4  tests/real-process/memory-crash/run.sh
+          c3a900ac8d9287d06c6bace927cd3a64ef0419db07f929df13f5aad08acaa34d  tests/real-process/memory-nolocal/deny-control.mjs
+          93e14cd3e1aded14eccac674c596619b0b15cb80fb1a7a732036bc87dc805b7c  tests/real-process/memory-nolocal/deny-hooks.mjs
+          0327978c0ed45868f24fea185065edecefc622a6010fd3f47cef306c251001e5  tests/real-process/memory-nolocal/deny-register.mjs
+          8068a803ea45a4382e5b44efe8ca2ac10fc0c79803241884a25436a4f744d68a  tests/real-process/memory-nolocal/entry.ts
+          2bb6e191f067b8dd464f14f32dc7cd2fcdba4e3e523f276639db177446e74e4e  tests/real-process/memory-nolocal/run.sh
+          d3968f781b8d668c8db9e41259ea9fbe500f5d9800dfb88d724271bc1485b8c0  tests/real-process/memory-reopen/entry.ts
+          b06e69a58d5770354263515d726d55cc103b9dfbedbf464b8ae67f8966826cea  tests/real-process/memory-reopen/run.sh
+          70d3bb21721f348b6d8ca90b9453d9c07aadfb4c13a33b38991b877a4c37e75a  tsconfig.memory-candidate.json
+          57d171b9c0448e87a2636516089bd6b8082a6d6626306fffdfd1435549761331  types.ts
+          MANIFEST
+          sed -i 's/^          //' "$RUNNER_TEMP/manifest.sha256"
+          cut -c67- "$RUNNER_TEMP/manifest.sha256" | sort > "$RUNNER_TEMP/allowed.txt"
+          echo ".github/workflows/memory-validation.yml" >> "$RUNNER_TEMP/allowed.txt"; sort -o "$RUNNER_TEMP/allowed.txt" "$RUNNER_TEMP/allowed.txt"
+          git diff --name-only "$BASE_COMMIT" HEAD | sort > "$RUNNER_TEMP/changed.txt"
+          diff "$RUNNER_TEMP/allowed.txt" "$RUNNER_TEMP/changed.txt"      # changed paths must be exactly the allowed set
+          sha256sum -c "$RUNNER_TEMP/manifest.sha256"
+          [ -z "$(git status --porcelain)" ]
+          echo "tree=$(git rev-parse HEAD^{tree}) head=$(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Workflow identity (git + sha256sum only, no product code)
+        run: |
+          set -euo pipefail
+          W=.github/workflows/memory-validation.yml
+          # The definition that runs for a push is the one in the pushed commit: assert it, then print what a reviewer can recompute from the reviewed file (sha256 and git blob id).
+          [ "$GITHUB_WORKFLOW_SHA" = "$(git rev-parse HEAD)" ]
+          { echo "workflow_file_sha256=$(sha256sum "$W" | cut -c1-64)"; echo "workflow_file_git_blob=$(git hash-object "$W")"; echo "tree_entry=$(git ls-tree HEAD "$W")"; echo "GITHUB_WORKFLOW_SHA=$GITHUB_WORKFLOW_SHA GITHUB_SHA=$GITHUB_SHA GITHUB_RUN_ID=$GITHUB_RUN_ID GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME GITHUB_WORKFLOW_REF=$GITHUB_WORKFLOW_REF"; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Dependencies (network ON; third-party install code only; no secrets; no product code)
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/deps"; mkdir -p "$D"; cp package.json package-lock.json "$D/"
+          docker run --name sil-deps --init --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            --memory 4g --pids-limit 1024 -e HOME=/tmp -e npm_config_cache=/tmp/npm -e PUPPETEER_SKIP_DOWNLOAD=true \
+            -e PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=true --tmpfs /tmp:size=2g,exec -v "$D:/d" -w /d "$NODE_IMAGE" \
+            sh -c 'npm ci --ignore-scripts && npm rebuild better-sqlite3 && ls node_modules/better-sqlite3/build/Release/*.node'
+          docker rm sil-deps
+          # Residual: only better-sqlite3 install script runs (explicit allowlist); its prebuilt binary download uses egress.
+
+      - name: Image (copy redis-server from a pinned official image; no apt)
+        run: |
+          set -euo pipefail
+          printf 'FROM %s\nCOPY --from=%s /usr/local/bin/redis-server /usr/local/bin/redis-server\nCOPY --from=%s /usr/lib/x86_64-linux-gnu/libssl.so.3 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/lib/x86_64-linux-gnu/\n' "$NODE_IMAGE" "$REDIS_IMAGE" "$REDIS_IMAGE" | docker build -t sil-val -
+          # Layer-inspected on 27 Nov: redis-server NEEDS libm, libssl.so.3, libcrypto.so.3, libc; node-slim has libc/libm only.
+          docker run --rm --network none sil-val sh -c 'cd / && printf "%s\n" "d0c7f7c99f0a1832746fb0741c3ebf45294d665ea0b6a1b9dc51edf5638b027f  /usr/local/bin/redis-server" "59d05945be216348714894906b60b8411e9d8dfdd414c38cb1024e3011bb9630  /usr/lib/x86_64-linux-gnu/libssl.so.3" "7c3c55df3d0972beaf53a784401711764aa764ad33c360e45bdc27e1c55a275b  /usr/lib/x86_64-linux-gnu/libcrypto.so.3" | sha256sum -c - && ldd /usr/local/bin/redis-server && ! ldd /usr/local/bin/redis-server | grep -q "not found" && redis-server --version'
+
+      - name: Read-only source copy (repo + node_modules), size-checked
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/src"; mkdir -p "$W"
+          mkdir -p "$RUNNER_TEMP/base"; git archive "$BASE_COMMIT" | tar -x -C "$RUNNER_TEMP/base"   # pristine base for the type-error delta
+          git ls-files -z | xargs -0 -I{} cp --parents {} "$W/"
+          cp -a "$RUNNER_TEMP/deps/node_modules" "$W/node_modules"
+          SZ=$(du -sm "$W" | cut -f1); echo "src_mb=$SZ"; [ "$SZ" -lt 3500 ]   # must fit the 4g tmpfs; the container re-checks with ENOSPC
+
+      - name: Validate (ALL product code, NO network)
+        run: |
+          set -uo pipefail
+          timeout --kill-after=20 3600 docker run --name sil-run --init --network none --read-only \
+            --tmpfs /tmp:size=768m,exec --tmpfs "/work:size=4g,exec,mode=0755,uid=$(id -u),gid=$(id -g)" \
+            --ulimit fsize=1073741824 --log-driver none \
+            --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --memory 11g --memory-swap 11g --pids-limit 1024 --cpus 2 \
+            -e HOME=/tmp -e NODE_OPTIONS=--max-old-space-size=4096 \
+            -v "$RUNNER_TEMP/src:/src:ro" -v "$RUNNER_TEMP/base:/base:ro" -w /work sil-val bash /src/scripts/validation/memory-validate.sh 2>&1 | tee "$RUNNER_TEMP/validate.log"
+          rc=${PIPESTATUS[0]}
+          { echo '### memory-validation'; echo "exit=$rc"; grep -E '^(->|==|interfaces|CapEff|external|overall|workdir|RESULT|tsc |FAIL|SILHOUETTE_INFERENCE_MODE|[0-9a-f]{64} )' "$RUNNER_TEMP/validate.log"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Evidence export (always; stage files verified in the log against the hash computed inside the container; no artifact)
+        if: always()
+        run: |
+          set -uo pipefail
+          O="$RUNNER_TEMP/out"; mkdir -p "$O"
+          cp "$RUNNER_TEMP/validate.log" "$O/validate-console-tee.log" 2>/dev/null || echo "no validate.log"
+          H=$(grep -m1 '^EVIDENCE-TAR-B64-BEGIN ' "$RUNNER_TEMP/validate.log" || true); echo "declared: ${H:-NONE}"
+          if [ -n "$H" ]; then
+            D=$(echo "$H" | sed -n 's/.*sha256=\([0-9a-f]\{64\}\).*/\1/p'); N=$(echo "$H" | sed -n 's/.* bytes=\([0-9]*\).*/\1/p')
+            awk '/^EVIDENCE-TAR-B64-BEGIN /{on=1;next} /^EVIDENCE-TAR-B64-END/{on=0} on' "$RUNNER_TEMP/validate.log" | base64 -d > "$O/stage-evidence.tar.gz" 2>/dev/null || echo "base64 decode problem"
+            A=$(sha256sum "$O/stage-evidence.tar.gz" | cut -c1-64); B=$(wc -c < "$O/stage-evidence.tar.gz")
+            echo "recomputed: sha256=$A bytes=$B"
+            if [ "$A" = "$D" ] && [ "$B" = "$N" ]; then
+              echo "EVIDENCE TAR VERIFIED against the in-container hash"
+              if command -v python3 >/dev/null 2>&1; then
+                python3 - "$O/stage-evidence.tar.gz" "$O/stages" <<'PYSAFE' || echo "EVIDENCE TAR NOT EXTRACTED (unsafe entry or extractor error; the verified tar is kept as is)"
+          import sys, os, tarfile, stat
+          tgz, out = sys.argv[1], sys.argv[2]
+          MAXN, MAXB = 5000, 200*1024*1024
+          def bad(m): print("UNSAFE-TAR: " + m); sys.exit(7)
+          os.makedirs(out, exist_ok=True)
+          root = os.path.realpath(out)
+          plan = []; seen = set(); total = 0
+          with tarfile.open(tgz, "r:gz") as t:
+              for m in t:
+                  n = m.name
+                  if len(plan) >= MAXN: bad("too many entries")
+                  if n == "" or "\x00" in n or "\\" in n or any(ord(c) < 32 or ord(c) == 127 for c in n): bad("bad characters in name %r" % n)
+                  if n.startswith("/") or (len(n) > 1 and n[1] == ":"): bad("absolute path %r" % n)
+                  parts = [p for p in n.split("/") if p not in ("", ".")]
+                  if not parts and m.isdir() and n in (".", "./"): continue
+                  if not parts or ".." in parts: bad("escaping or empty path %r" % n)
+                  key = "/".join(parts)
+                  if key in seen: bad("duplicate entry %r" % n)
+                  seen.add(key)
+                  if m.isdir(): kind = "d"
+                  elif m.isreg(): kind = "f"
+                  else: bad("entry type not allowed (link, device, fifo or other) %r type=%r" % (n, m.type))
+                  total += m.size
+                  if total > MAXB: bad("total size over limit")
+                  dest = os.path.realpath(os.path.join(root, *parts))
+                  if os.path.commonpath([root, dest]) != root or dest == root: bad("resolves outside the output dir %r" % n)
+                  plan.append((kind, parts, m.size))
+          # second pass: write files ourselves (no extractall, no owner, no modes, no links)
+          nf = 0
+          with tarfile.open(tgz, "r:gz") as t:
+              for m in t:
+                  parts = [p for p in m.name.split("/") if p not in ("", ".")]
+                  if not parts: continue
+                  dest = os.path.join(root, *parts)
+                  for p in (os.path.dirname(dest),):
+                      rp = os.path.realpath(p) if os.path.exists(p) else None
+                      if rp is not None and os.path.commonpath([root, rp]) != root: bad("parent resolves outside %r" % m.name)
+                  if m.isdir():
+                      os.makedirs(dest, exist_ok=True); continue
+                  os.makedirs(os.path.dirname(dest), exist_ok=True)
+                  if os.path.islink(dest) or os.path.exists(dest): bad("destination already exists %r" % m.name)
+                  src = t.extractfile(m); fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+                  with os.fdopen(fd, "wb") as w:
+                      while True:
+                          b = src.read(1 << 20)
+                          if not b: break
+                          w.write(b)
+                  nf += 1
+          print("SAFE-EXTRACT OK files=%d" % nf)
+          PYSAFE
+              else echo "EVIDENCE TAR NOT EXTRACTED (python3 not available; verified tar kept as is)"; fi
+            else echo "EVIDENCE TAR MISMATCH (kept as is, not reconstructed)"; fi
+          fi
+          (cd "$O" && find . -type f | sort | xargs sha256sum) | tee "$O/SHA256SUMS.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "evidence_bytes=$(du -sb "$O" | cut -f1)"
+      - name: Container final state (always)
+        if: always()
+        run: |
+          set -uo pipefail
+          docker ps -a --format '{{.Names}} {{.Status}}'
+          if docker inspect sil-run >/dev/null 2>&1; then
+            docker inspect sil-run --format 'network={{.HostConfig.NetworkMode}} readonly={{.HostConfig.ReadonlyRootfs}} mem={{.HostConfig.Memory}} pids={{.HostConfig.PidsLimit}} user={{.Config.User}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' | tee "$RUNNER_TEMP/inspect.txt"
+            grep -q 'network=none' "$RUNNER_TEMP/inspect.txt" && grep -q 'readonly=true' "$RUNNER_TEMP/inspect.txt" && grep -q 'mem=11811160064' "$RUNNER_TEMP/inspect.txt" || { echo "INSPECT MISMATCH"; docker rm -f sil-run sil-deps 2>/dev/null; exit 1; }
+            cat "$RUNNER_TEMP/inspect.txt" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          docker rm -f sil-run sil-deps 2>/dev/null || true
+          test -z "$(docker ps -aq)" && echo "no containers left"
